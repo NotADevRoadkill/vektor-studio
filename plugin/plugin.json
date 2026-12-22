@@ -1,0 +1,12 @@
+{
+  "name": "vektor",
+  "displayName": "Vektor Studio",
+  "version": "0.2.0",
+  "description": "Direct control of the local Vektor 4K video editor across any workspace: general multi-track editing, compositing, grading, long-form compilations, AMD AMF hardware rendering, plus specialized viral streamer clipping & zero-context QC auditing.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Assemble a 16:9 season compilation with chapter title cards in Vektor and render with AMD AMF",
+    "Inspect BenchmarkEdit.vektor and summarize every clip, effect, and keyframe",
+    "Clip the funniest moment from this Indonesian YouTube stream into a 9:16 Short and iterate until >= 85/100 QC"
+  ]
+}

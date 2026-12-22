@@ -1,0 +1,13 @@
+{
+  "mcpServers": {
+    "vektor_studio": {
+      "command": "node",
+      "args": [
+        "C:\\Users\\alber\\.gemini\\config\\plugins\\vektor\\server\\vektor-mcp.mjs"
+      ],
+      "env": {
+        "VEKTOR_WORKSPACE": "C:\\Users\\alber\\Desktop\\Prototype Projects\\VideoEditor"
+      }
+    }
+  }
+}

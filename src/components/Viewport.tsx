@@ -1,0 +1,1034 @@
+import React, { useEffect, useRef, useState } from 'react';
+import {
+  ChevronLeft,
+  ChevronRight,
+  Frame,
+  Pause,
+  Play,
+  SkipBack,
+  SkipForward,
+} from 'lucide-react';
+import {
+  evaluateKeyframedValue,
+  getTimelineDuration,
+  useEditorStore,
+} from '../state/editorStore';
+import { VideoDecoderPool } from '../engine/VideoDecoderPool';
+import {
+  emitScopeSample,
+  WebGLCompositor,
+  type RenderLayer,
+} from '../engine/WebGLCompositor';
+import { AudioEngine, type StereoMeterLevels } from '../engine/AudioEngine';
+import { assetCache } from '../engine/AssetCache';
+import { formatTimecode } from '../lib/formatters';
+import { defaultTransform, type PreviewScale } from '../types/project';
+import { ContextMenu, type ContextMenuState } from './ContextMenu';
+
+export const Viewport: React.FC = () => {
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const poolRef = useRef<VideoDecoderPool | null>(null);
+  const compRef = useRef<WebGLCompositor | null>(null);
+  const audioRef = useRef<AudioEngine | null>(null);
+  const dragStateRef = useRef<{
+    clipId: string;
+    mode:
+      | 'move-video'
+      | 'scale-video'
+      | 'rotate-video'
+      | 'move-text'
+      | 'scale-text'
+      | 'move-pill'
+      | 'move-callout-ring'
+      | 'scale-callout-ring'
+      | 'move-callout-card'
+      | 'move-callout-arrow-from'
+      | 'move-callout-arrow-to';
+    startX: number;
+    startY: number;
+    origX: number;
+    origY: number;
+    origScale: number;
+    origRot: number;
+    origFontSize: number;
+    origRx?: number;
+    origRy?: number;
+  } | null>(null);
+
+  const [meter, setMeter] = useState<StereoMeterLevels>({
+    leftDb: -60,
+    rightDb: -60,
+    clipping: false,
+  });
+  const [ctxMenu, setCtxMenu] = useState<ContextMenuState | null>(null);
+
+  const currentTimeSec = useEditorStore((s) => s.currentTimeSec);
+  const isPlaying = useEditorStore((s) => s.isPlaying);
+  const shuttleRate = useEditorStore((s) => s.shuttleRate);
+  const projectWidth = useEditorStore((s) => s.projectWidth);
+  const projectHeight = useEditorStore((s) => s.projectHeight);
+  const projectFps = useEditorStore((s) => s.projectFps);
+  const previewFps = useEditorStore((s) => s.previewFps);
+  const previewScale = useEditorStore((s) => s.previewScale);
+  const showSafeZones = useEditorStore((s) => s.showSafeZones);
+  const clips = useEditorStore((s) => s.clips);
+  const captions = useEditorStore((s) => s.captions);
+  const telemetry = useEditorStore((s) => s.telemetry);
+  const setCurrentTime = useEditorStore((s) => s.setCurrentTime);
+  const setPlaying = useEditorStore((s) => s.setPlaying);
+  const shuttleStep = useEditorStore((s) => s.shuttleStep);
+  const setPreviewScale = useEditorStore((s) => s.setPreviewScale);
+  const toggleSafeZones = useEditorStore((s) => s.toggleSafeZones);
+  const updateClipTransform = useEditorStore((s) => s.updateClipTransform);
+  const updateClipText = useEditorStore((s) => s.updateClipText);
+  const updateClipGraphic = useEditorStore((s) => s.updateClipGraphic);
+  const splitAtPlayhead = useEditorStore((s) => s.splitAtPlayhead);
+  const setShowExportModal = useEditorStore((s) => s.setShowExportModal);
+  const selectedClipId = useEditorStore((s) => s.selectedClipId);
+  const selectedClip = useEditorStore((s) => s.clips.find((c) => c.id === s.selectedClipId) ?? null);
+  const beginBatchEdit = useEditorStore((s) => s.beginBatchEdit);
+  const endBatchEdit = useEditorStore((s) => s.endBatchEdit);
+
+  const totalDur = getTimelineDuration(clips, captions);
+
+  // React to Memory Pressure Guard from Rust backend
+  useEffect(() => {
+    if (!telemetry) return;
+    poolRef.current?.setMemoryPressure(telemetry.memoryPressure);
+    if (telemetry.memoryPressure === 'critical') {
+      assetCache.purgeNonEssential();
+    }
+  }, [telemetry?.memoryPressure]);
+
+  // Master 60 FPS Render & Sync Loop
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const pool = new VideoDecoderPool(3);
+    const comp = new WebGLCompositor(canvas);
+    const audio = new AudioEngine();
+    poolRef.current = pool;
+    compRef.current = comp;
+    audioRef.current = audio;
+
+    let rafId = 0;
+    let lastTs = performance.now();
+    let lastFrameMs = 16;
+    let fpsCounter = 0;
+    let fpsWindowStart = performance.now();
+    let lastMeterUpdate = 0;
+    let lastScopeUpdate = 0;
+    let lastIdleSig = '';
+    let lastClipsRef: unknown = null;
+    let lastTracksRef: unknown = null;
+    let lastCaptionsRef: unknown = null;
+    let lastCapStyleRef: unknown = null;
+
+    const IMPACT_SFX_RE = /vine[-_ ]?boom|bass[-_ ]?drop|record[-_ ]?(scratch|stop)|sub[-_ ]?thud|horror[-_ ]?sting|camera[-_ ]?shutter|dramatic[-_ ]?slap|bruh[-_ ]?horn/i;
+
+    const tick = (now: number) => {
+      rafId = requestAnimationFrame(tick);
+      const dtSec = Math.min(0.1, Math.max(0, (now - lastTs) / 1000));
+      lastTs = now;
+
+      const state = useEditorStore.getState();
+      let t = state.currentTimeSec;
+      const dur = Math.max(0.1, getTimelineDuration(state.clips, state.captions));
+
+      if (state.isPlaying && state.shuttleRate !== 0) {
+        t += dtSec * state.shuttleRate;
+        const loopEnd = state.outPointSec ?? dur;
+        const loopStart = state.inPointSec ?? 0;
+        if (state.shuttleRate > 0 && t >= loopEnd) {
+          t = loopEnd;
+          state.setPlaying(false, 0);
+        } else if (state.shuttleRate < 0 && t <= loopStart) {
+          t = loopStart;
+          state.setPlaying(false, 0);
+        }
+        state.setCurrentTime(t);
+      }
+
+      const bootstrap = state.bootstrap;
+      const trackMap = new Map(state.tracks.map((tr) => [tr.id, tr]));
+      const mediaMap = new Map(state.media.map((m) => [m.id, m]));
+      const anySolo = state.tracks.some((tr) => tr.solo);
+
+      // Sort visual layers bottom-to-top
+      const activeVisual = state.clips
+        .filter((c) => c.kind === 'video' || c.kind === 'image')
+        .filter((c) => !trackMap.get(c.trackId)?.hidden)
+        .filter((c) => t >= c.startSec && t < c.startSec + c.durationSec)
+        .sort((a, b) => (trackMap.get(a.trackId)?.order ?? 0) - (trackMap.get(b.trackId)?.order ?? 0));
+
+      const activeGraphics = state.clips
+        .filter((c) => c.kind === 'graphic')
+        .filter((c) => !trackMap.get(c.trackId)?.hidden)
+        .filter((c) => t >= c.startSec && t < c.startSec + c.durationSec)
+        .sort((a, b) => (trackMap.get(a.trackId)?.order ?? 0) - (trackMap.get(b.trackId)?.order ?? 0))
+        .map((clip) => ({ clip, localTimeSec: t - clip.startSec }));
+
+      const activeAudioOnly = state.clips
+        .filter((c) => c.kind === 'audio')
+        .filter((c) => t >= c.startSec && t < c.startSec + c.durationSec);
+
+      const activeText = state.clips
+        .filter((c) => c.kind === 'text')
+        .filter((c) => !trackMap.get(c.trackId)?.hidden)
+        .filter((c) => t >= c.startSec && t < c.startSec + c.durationSec)
+        .map((clip) => ({ clip, localTimeSec: t - clip.startSec }));
+
+      const activeAdjustments = state.clips
+        .filter((c) => c.kind === 'adjustment')
+        .filter((c) => !trackMap.get(c.trackId)?.hidden)
+        .filter((c) => t >= c.startSec && t < c.startSec + c.durationSec);
+
+      const activeCaps = state.captions.filter((c) => t >= c.startSec && t <= c.endSec);
+
+      // Compute Auto-Silence-Drop duck factor from any impact SFX active within [t-dur, t+30ms]
+      const impactTrackIds = new Set<string>();
+      for (const ac of state.clips) {
+        if (ac.kind !== 'audio' || ac.muted) continue;
+        if (trackMap.get(ac.trackId)?.muted) continue;
+        const duckEnd = ac.startSec + Math.min(1.35, Math.max(0.25, ac.durationSec));
+        if (t >= ac.startSec - 0.03 && t <= duckEnd) {
+          const asset = ac.mediaId ? mediaMap.get(ac.mediaId) : null;
+          const hay = `${ac.id} ${ac.name} ${asset?.path ?? ''}`;
+          if (IMPACT_SFX_RE.test(hay)) {
+            impactTrackIds.add(ac.trackId);
+          }
+        }
+      }
+
+      const activeIds = new Set<string>();
+      const layers: RenderLayer[] = [];
+      // Split-screen shared decoder map: reuse ONE <video> when V1+V2 read same media at same timestamp!
+      const sharedVideoMap = new Map<string, { video: HTMLVideoElement; targetSec: number; speed: number }>();
+      let videoStateStamp = '';
+
+      if (bootstrap) {
+        for (const clip of activeVisual) {
+          if (!clip.mediaId) continue;
+          const asset = mediaMap.get(clip.mediaId);
+          if (!asset) continue;
+          const localTimeSec = t - clip.startSec;
+
+          if (clip.kind === 'image') {
+            const img = pool.acquireImage(asset, bootstrap.mediaServerPort, bootstrap.mediaServerToken);
+            if (img) {
+              layers.push({ clip, source: img, localTimeSec });
+              videoStateStamp += `i:${asset.id}:${img.naturalWidth};`;
+            }
+            continue;
+          }
+
+          const targetMediaSec = clip.sourceInSec + localTimeSec * clip.speed;
+          const shared = sharedVideoMap.get(asset.id);
+          let video: HTMLVideoElement;
+          const track = trackMap.get(clip.trackId);
+          const clipAudioMuted = clip.muted || (track?.muted ?? false) || !asset.hasAudio;
+
+          if (
+            shared &&
+            clipAudioMuted &&
+            Math.abs(shared.targetSec - targetMediaSec) < 0.05 &&
+            Math.abs(shared.speed - clip.speed) < 0.01
+          ) {
+            video = shared.video;
+          } else {
+            activeIds.add(clip.id);
+            video = pool.acquireVideo(
+              clip.id,
+              asset,
+              state.proxyMode,
+              bootstrap.mediaServerPort,
+              bootstrap.mediaServerToken
+            );
+            pool.syncVideo(
+              video,
+              clip.id,
+              targetMediaSec,
+              state.isPlaying,
+              state.shuttleRate * clip.speed
+            );
+            if (!shared) {
+              sharedVideoMap.set(asset.id, { video, targetSec: targetMediaSec, speed: clip.speed });
+            }
+            if (asset.hasAudio) {
+              const shouldDuck =
+                (track?.autoSilenceDrop ?? false) &&
+                Array.from(impactTrackIds).some((tid) => tid !== clip.trackId);
+              audio.attachAndMix(
+                video,
+                clip,
+                track,
+                anySolo,
+                localTimeSec,
+                state.isPlaying && state.shuttleRate > 0,
+                shouldDuck ? 0.0 : 1.0
+              );
+            } else {
+              video.muted = true;
+            }
+          }
+          if (video.readyState >= 2) {
+            layers.push({ clip, source: video, localTimeSec });
+            videoStateStamp += `v:${clip.id}:${video.readyState}:${Math.round(video.currentTime * 1000)};`;
+          }
+        }
+
+        // Route standalone audio clips through pooled HTMLVideoElement/Audio mixer
+        for (const clip of activeAudioOnly) {
+          if (!clip.mediaId) continue;
+          const asset = mediaMap.get(clip.mediaId);
+          if (!asset) continue;
+          activeIds.add(clip.id);
+          const localTimeSec = t - clip.startSec;
+          const el = pool.acquireVideo(
+            clip.id,
+            asset,
+            'original',
+            bootstrap.mediaServerPort,
+            bootstrap.mediaServerToken
+          );
+          pool.syncVideo(
+            el,
+            clip.id,
+            clip.sourceInSec + localTimeSec * clip.speed,
+            state.isPlaying,
+            state.shuttleRate * clip.speed
+          );
+          const track = trackMap.get(clip.trackId);
+          const shouldDuck =
+            (track?.autoSilenceDrop ?? false) &&
+            Array.from(impactTrackIds).some((tid) => tid !== clip.trackId);
+          audio.attachAndMix(
+            el,
+            clip,
+            track,
+            anySolo,
+            localTimeSec,
+            state.isPlaying && state.shuttleRate > 0,
+            shouldDuck ? 0.0 : 1.0
+          );
+        }
+
+        // Lookahead pre-warm next cut clip within 1.2s if decoder pool has spare slot
+        if (state.isPlaying && pool.activeCount < pool.getMaxSlots()) {
+          const upcoming = state.clips.find(
+            (c) =>
+              c.kind === 'video' &&
+              !activeIds.has(c.id) &&
+              c.startSec > t &&
+              c.startSec - t < 1.2
+          );
+          if (upcoming?.mediaId) {
+            const asset = mediaMap.get(upcoming.mediaId);
+            if (asset) {
+              const v = pool.acquireVideo(
+                upcoming.id,
+                asset,
+                state.proxyMode,
+                bootstrap.mediaServerPort,
+                bootstrap.mediaServerToken
+              );
+              pool.syncVideo(v, upcoming.id, upcoming.sourceInSec, false, 1);
+            }
+          }
+        }
+      }
+
+      pool.pauseInactive(activeIds);
+
+      // Zero-Idle-GPU Optimization (Ryzen 3 5300U / Vega 6):
+      // When paused and no state/frame/resize changed, skip WebGL rendering completely (0% idle GPU!).
+      const idleSig = `${Math.round(t * 1000)}|${state.previewScale}|${state.projectWidth}x${state.projectHeight}|${state.backgroundFill}|${videoStateStamp}|g:${activeGraphics.length}`;
+      const refsUnchanged =
+        state.clips === lastClipsRef &&
+        state.tracks === lastTracksRef &&
+        state.captions === lastCaptionsRef &&
+        state.captionStyle === lastCapStyleRef;
+
+      if (!state.isPlaying && refsUnchanged && idleSig === lastIdleSig) {
+        if (now - lastMeterUpdate >= 120) {
+          lastMeterUpdate = now;
+          setMeter(audio.sampleLevels(false));
+        }
+        return;
+      }
+
+      lastIdleSig = idleSig;
+      lastClipsRef = state.clips;
+      lastTracksRef = state.tracks;
+      lastCaptionsRef = state.captions;
+      lastCapStyleRef = state.captionStyle;
+
+      const renderStart = performance.now();
+      comp.resizeForPreview(
+        state.projectWidth,
+        state.projectHeight,
+        state.previewScale,
+        state.isPlaying,
+        lastFrameMs
+      );
+      comp.render(
+        layers,
+        activeAdjustments,
+        activeText,
+        activeCaps,
+        state.projectWidth,
+        state.projectHeight,
+        t,
+        state.captionStyle,
+        state.backgroundFill,
+        activeGraphics
+      );
+      lastFrameMs = performance.now() - renderStart;
+
+      // Throttle tiny 96x54 scope readback to 12 Hz ONLY when Color Scopes are open
+      if (state.showScopes && now - lastScopeUpdate >= 84) {
+        lastScopeUpdate = now;
+        const sample = comp.captureScopeSample();
+        if (sample) emitScopeSample(sample);
+      }
+
+      // Update live preview FPS every 500ms
+      fpsCounter++;
+      if (now - fpsWindowStart >= 500) {
+        const fpsVal = Math.round((fpsCounter * 1000) / (now - fpsWindowStart));
+        state.setPreviewFps(fpsVal);
+        fpsCounter = 0;
+        fpsWindowStart = now;
+      }
+
+      // Throttle stereo dB meter React state updates to ~20 Hz
+      if (now - lastMeterUpdate >= 48) {
+        lastMeterUpdate = now;
+        setMeter(audio.sampleLevels(state.isPlaying && state.shuttleRate > 0));
+      }
+    };
+
+    rafId = requestAnimationFrame(tick);
+
+    return () => {
+      cancelAnimationFrame(rafId);
+      pool.disposeAll();
+      comp.dispose();
+      audio.dispose();
+    };
+  }, []);
+
+  const stepFrame = (delta: number) => {
+    setPlaying(false, 0);
+    setCurrentTime(Math.max(0, currentTimeSec + delta / Math.max(1, projectFps)));
+  };
+
+  const handleViewportPointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    const state = useEditorStore.getState();
+    if (!state.selectedClipId) return;
+    const clip = state.clips.find((c) => c.id === state.selectedClipId);
+    if (!clip) return;
+    if (clip.kind === 'text' && clip.text) {
+      beginBatchEdit();
+      dragStateRef.current = {
+        clipId: clip.id,
+        mode: 'move-text',
+        startX: e.clientX,
+        startY: e.clientY,
+        origX: clip.text.x,
+        origY: clip.text.y,
+        origScale: 1,
+        origRot: 0,
+        origFontSize: clip.text.fontSize,
+      };
+      e.currentTarget.setPointerCapture(e.pointerId);
+      return;
+    }
+    if (clip.kind === 'graphic' && clip.graphic?.template === 'pill-badge' && clip.graphic.pill) {
+      beginBatchEdit();
+      dragStateRef.current = {
+        clipId: clip.id,
+        mode: 'move-pill',
+        startX: e.clientX,
+        startY: e.clientY,
+        origX: clip.graphic.pill.xPosition ?? 0.5,
+        origY: clip.graphic.pill.yPosition ?? 0.3833,
+        origScale: 1,
+        origRot: 0,
+        origFontSize: 54,
+      };
+      e.currentTarget.setPointerCapture(e.pointerId);
+      return;
+    }
+    if (clip.kind !== 'video' && clip.kind !== 'image') return;
+    beginBatchEdit();
+    dragStateRef.current = {
+      clipId: clip.id,
+      mode: 'move-video',
+      startX: e.clientX,
+      startY: e.clientY,
+      origX: clip.transform.x,
+      origY: clip.transform.y,
+      origScale: clip.transform.scale,
+      origRot: clip.transform.rotation,
+      origFontSize: 48,
+    };
+    e.currentTarget.setPointerCapture(e.pointerId);
+  };
+
+  const handleViewportPointerMove = (e: React.PointerEvent<HTMLElement>) => {
+    const drag = dragStateRef.current;
+    if (!drag || !canvasRef.current) return;
+    const rect = canvasRef.current.getBoundingClientRect();
+
+    if (drag.mode === 'move-video') {
+      const dx = ((e.clientX - drag.startX) / Math.max(1, rect.width)) * 2;
+      const dy = ((e.clientY - drag.startY) / Math.max(1, rect.height)) * 2;
+      let nx = drag.origX + dx;
+      let ny = drag.origY + dy;
+      if (Math.abs(nx) < 0.03) nx = 0;
+      if (Math.abs(ny) < 0.03) ny = 0;
+      updateClipTransform(
+        drag.clipId,
+        { x: Math.round(nx * 1000) / 1000, y: Math.round(ny * 1000) / 1000 },
+        false
+      );
+    } else if (drag.mode === 'scale-video') {
+      const distDelta = (e.clientX - drag.startX) / Math.max(1, rect.width * 0.45);
+      const nextScale = Math.max(0.1, Math.min(4, drag.origScale + distDelta));
+      updateClipTransform(drag.clipId, { scale: Math.round(nextScale * 100) / 100 }, false);
+    } else if (drag.mode === 'rotate-video') {
+      const cx = rect.left + rect.width * (0.5 + drag.origX * 0.5);
+      const cy = rect.top + rect.height * (0.5 + drag.origY * 0.5);
+      const a0 = Math.atan2(drag.startY - cy, drag.startX - cx);
+      const a1 = Math.atan2(e.clientY - cy, e.clientX - cx);
+      let deg = drag.origRot + ((a1 - a0) * 180) / Math.PI;
+      if (e.shiftKey) deg = Math.round(deg / 15) * 15;
+      updateClipTransform(drag.clipId, { rotation: Math.round(deg * 10) / 10 }, false);
+    } else if (drag.mode === 'move-text') {
+      const dx = (e.clientX - drag.startX) / Math.max(1, rect.width);
+      const dy = (e.clientY - drag.startY) / Math.max(1, rect.height);
+      let nx = Math.max(0.05, Math.min(0.95, drag.origX + dx));
+      let ny = Math.max(0.05, Math.min(0.95, drag.origY + dy));
+      if (Math.abs(nx - 0.5) < 0.02) nx = 0.5;
+      if (Math.abs(ny - 0.5) < 0.02) ny = 0.5;
+      updateClipText(
+        drag.clipId,
+        { x: Math.round(nx * 1000) / 1000, y: Math.round(ny * 1000) / 1000 },
+        false
+      );
+    } else if (drag.mode === 'scale-text') {
+      const delta = (e.clientX - drag.startX) * 0.25;
+      const nextFs = Math.max(18, Math.min(140, Math.round(drag.origFontSize + delta)));
+      updateClipText(drag.clipId, { fontSize: nextFs }, false);
+    } else if (drag.mode === 'move-pill') {
+      const clip = useEditorStore.getState().clips.find((c) => c.id === drag.clipId);
+      if (clip?.graphic?.pill) {
+        const dx = (e.clientX - drag.startX) / Math.max(1, rect.width);
+        const dy = (e.clientY - drag.startY) / Math.max(1, rect.height);
+        let nx = Math.max(0.1, Math.min(0.9, drag.origX + dx));
+        const ny = Math.max(0.06, Math.min(0.94, drag.origY + dy));
+        if (Math.abs(nx - 0.5) < 0.025) nx = 0.5;
+        updateClipGraphic(
+          drag.clipId,
+          {
+            pill: {
+              ...clip.graphic.pill,
+              xPosition: Math.round(nx * 1000) / 1000,
+              yPosition: Math.round(ny * 1000) / 1000,
+            },
+          },
+          false
+        );
+      }
+    } else if (
+      drag.mode === 'move-callout-ring' ||
+      drag.mode === 'scale-callout-ring' ||
+      drag.mode === 'move-callout-card' ||
+      drag.mode === 'move-callout-arrow-from' ||
+      drag.mode === 'move-callout-arrow-to'
+    ) {
+      const clip = useEditorStore.getState().clips.find((c) => c.id === drag.clipId);
+      const co = clip?.graphic?.callout;
+      if (clip?.graphic && co) {
+        const pr = co.panelRect;
+        const pw = rect.width * (pr ? pr.w : 1);
+        const ph = rect.height * (pr ? pr.h : 1);
+        const dx = (e.clientX - drag.startX) / Math.max(1, pw);
+        const dy = (e.clientY - drag.startY) / Math.max(1, ph);
+        const r3 = (v: number) => Math.round(v * 1000) / 1000;
+
+        if (drag.mode === 'move-callout-ring' && co.spotlight) {
+          updateClipGraphic(
+            drag.clipId,
+            {
+              callout: {
+                ...co,
+                spotlight: {
+                  ...co.spotlight,
+                  cx: r3(Math.max(0.05, Math.min(0.95, drag.origX + dx))),
+                  cy: r3(Math.max(0.05, Math.min(0.95, drag.origY + dy))),
+                },
+              },
+            },
+            false
+          );
+        } else if (drag.mode === 'scale-callout-ring' && co.spotlight) {
+          updateClipGraphic(
+            drag.clipId,
+            {
+              callout: {
+                ...co,
+                spotlight: {
+                  ...co.spotlight,
+                  rx: r3(Math.max(0.04, Math.min(0.48, (drag.origRx ?? 0.14) + dx))),
+                  ry: r3(Math.max(0.04, Math.min(0.48, (drag.origRy ?? 0.14) + dy))),
+                },
+              },
+            },
+            false
+          );
+        } else if (drag.mode === 'move-callout-card' && co.card) {
+          updateClipGraphic(
+            drag.clipId,
+            {
+              callout: {
+                ...co,
+                card: {
+                  ...co.card,
+                  x: r3(Math.max(0.01, Math.min(0.95 - co.card.w, drag.origX + dx))),
+                  y: r3(Math.max(0.01, Math.min(0.95 - co.card.h, drag.origY + dy))),
+                },
+              },
+            },
+            false
+          );
+        } else if (drag.mode === 'move-callout-arrow-from' && co.arrow) {
+          updateClipGraphic(
+            drag.clipId,
+            {
+              callout: {
+                ...co,
+                arrow: {
+                  ...co.arrow,
+                  from: [
+                    r3(Math.max(0.02, Math.min(0.98, drag.origX + dx))),
+                    r3(Math.max(0.02, Math.min(0.98, drag.origY + dy))),
+                  ],
+                },
+              },
+            },
+            false
+          );
+        } else if (drag.mode === 'move-callout-arrow-to' && co.arrow) {
+          updateClipGraphic(
+            drag.clipId,
+            {
+              callout: {
+                ...co,
+                arrow: {
+                  ...co.arrow,
+                  to: [
+                    r3(Math.max(0.02, Math.min(0.98, drag.origX + dx))),
+                    r3(Math.max(0.02, Math.min(0.98, drag.origY + dy))),
+                  ],
+                },
+              },
+            },
+            false
+          );
+        }
+      }
+    }
+  };
+
+  const handleViewportPointerUp = () => {
+    if (dragStateRef.current) {
+      endBatchEdit();
+    }
+    dragStateRef.current = null;
+  };
+
+  const startGizmoDrag = (
+    e: React.PointerEvent<HTMLDivElement>,
+    mode: 'scale-video' | 'rotate-video' | 'scale-text'
+  ) => {
+    if (!selectedClip) return;
+    e.stopPropagation();
+    beginBatchEdit();
+    dragStateRef.current = {
+      clipId: selectedClip.id,
+      mode,
+      startX: e.clientX,
+      startY: e.clientY,
+      origX: selectedClip.kind === 'text' ? (selectedClip.text?.x ?? 0.5) : selectedClip.transform.x,
+      origY: selectedClip.kind === 'text' ? (selectedClip.text?.y ?? 0.5) : selectedClip.transform.y,
+      origScale: selectedClip.transform.scale,
+      origRot: selectedClip.transform.rotation,
+      origFontSize: selectedClip.text?.fontSize ?? 52,
+    };
+    e.currentTarget.setPointerCapture(e.pointerId);
+  };
+
+  const gizmoVisible =
+    selectedClip &&
+    currentTimeSec >= selectedClip.startSec &&
+    currentTimeSec <= selectedClip.startSec + selectedClip.durationSec &&
+    (selectedClip.kind === 'video' || selectedClip.kind === 'image' || selectedClip.kind === 'text');
+
+  const gizmoLocalT = selectedClip ? Math.max(0, currentTimeSec - selectedClip.startSec) : 0;
+  const gizmoCenterX =
+    selectedClip?.kind === 'text'
+      ? (selectedClip.text?.x ?? 0.5) * 100
+      : selectedClip
+        ? (0.5 + evaluateKeyframedValue(selectedClip, 'x', gizmoLocalT) * 0.5) * 100
+        : 50;
+  const gizmoCenterY =
+    selectedClip?.kind === 'text'
+      ? (selectedClip.text?.y ?? 0.5) * 100
+      : selectedClip
+        ? (0.5 + evaluateKeyframedValue(selectedClip, 'y', gizmoLocalT) * 0.5) * 100
+        : 50;
+  const gizmoRot =
+    selectedClip && selectedClip.kind !== 'text'
+      ? evaluateKeyframedValue(selectedClip, 'rotation', gizmoLocalT)
+      : 0;
+
+  const startCalloutDrag = (
+    e: React.PointerEvent<HTMLDivElement>,
+    mode:
+      | 'move-callout-ring'
+      | 'scale-callout-ring'
+      | 'move-callout-card'
+      | 'move-callout-arrow-from'
+      | 'move-callout-arrow-to',
+    origX: number,
+    origY: number,
+    origRx?: number,
+    origRy?: number
+  ) => {
+    if (!selectedClip) return;
+    e.stopPropagation();
+    beginBatchEdit();
+    dragStateRef.current = {
+      clipId: selectedClip.id,
+      mode,
+      startX: e.clientX,
+      startY: e.clientY,
+      origX,
+      origY,
+      origScale: 1,
+      origRot: 0,
+      origFontSize: 48,
+      origRx,
+      origRy,
+    };
+    e.currentTarget.setPointerCapture(e.pointerId);
+  };
+
+  const calloutGizmoActive =
+    selectedClip &&
+    selectedClip.kind === 'graphic' &&
+    selectedClip.graphic?.template === 'freeze-callout' &&
+    selectedClip.graphic.callout &&
+    currentTimeSec >= selectedClip.startSec &&
+    currentTimeSec <= selectedClip.startSec + selectedClip.durationSec;
+
+  const isPortrait = projectHeight > projectWidth;
+  const dbToPct = (db: number) => Math.max(0, Math.min(100, ((db + 60) / 60) * 100));
+
+  return (
+    <section className="viewport-panel">
+      <div className="viewport-stage-row">
+        <div className="viewport-canvas-wrap">
+          <div
+            className="viewport-stage-box"
+            style={{ aspectRatio: `${projectWidth || 16} / ${projectHeight || 9}` }}
+          >
+            <canvas
+              ref={canvasRef}
+              className="viewport-canvas"
+              width={1280}
+              height={720}
+              onPointerDown={handleViewportPointerDown}
+              onPointerMove={handleViewportPointerMove}
+              onPointerUp={handleViewportPointerUp}
+              onContextMenu={(e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                setCtxMenu({
+                  x: e.clientX,
+                  y: e.clientY,
+                  items: [
+                    {
+                      id: 'play',
+                      label: isPlaying ? 'Pause Playback' : 'Play Sequence',
+                      shortcut: 'Space',
+                      onSelect: () => setPlaying(!isPlaying, isPlaying ? 0 : 1),
+                    },
+                    {
+                      id: 'split',
+                      label: 'Split at Playhead',
+                      shortcut: 'S',
+                      onSelect: () => splitAtPlayhead(),
+                    },
+                    { id: 'd1', divider: true },
+                    {
+                      id: 'guides',
+                      label: showSafeZones ? 'Hide Safe Zone Guides' : 'Show TikTok / Shorts Safe Zones',
+                      onSelect: () => toggleSafeZones(),
+                    },
+                    {
+                      id: 'reset',
+                      label: 'Reset Selected Clip Transform',
+                      disabled: !selectedClipId,
+                      onSelect: () => {
+                        if (selectedClipId) {
+                          updateClipTransform(selectedClipId, defaultTransform(), true);
+                        }
+                      },
+                    },
+                    { id: 'd2', divider: true },
+                    {
+                      id: 'export',
+                      label: 'Export Sequence...',
+                      onSelect: () => setShowExportModal(true),
+                    },
+                  ],
+                });
+              }}
+            />
+            {showSafeZones && (
+              <div className="safe-guides">
+                {isPortrait ? (
+                  <>
+                    <div className="safe-shorts-top"><span>TOP UI</span></div>
+                    <div className="safe-shorts-right"><span>ACTIONS</span></div>
+                    <div className="safe-shorts-bottom"><span>CAPTION / HANDLE UI</span></div>
+                    <div className="safe-shorts-box" />
+                  </>
+                ) : (
+                  <>
+                    <div className="safe-action" />
+                    <div className="safe-title" />
+                  </>
+                )}
+              </div>
+            )}
+
+            {/* Live Interactive Handles for Freeze-Frame Callout Graphics (Ring, Card, Arrow) */}
+            {calloutGizmoActive && selectedClip?.graphic?.callout && (() => {
+              const co = selectedClip.graphic.callout;
+              const pr = co.panelRect;
+              const px = (nx: number) => ((pr ? pr.x + nx * pr.w : nx) * 100);
+              const py = (ny: number) => ((pr ? pr.y + ny * pr.h : ny) * 100);
+              const pw = (nw: number) => ((pr ? nw * pr.w : nw) * 100);
+              const ph = (nh: number) => ((pr ? nh * pr.h : nh) * 100);
+              return (
+                <>
+                  {co.spotlight && (
+                    <div
+                      className="callout-handle-ring"
+                      style={{
+                        left: `${px(co.spotlight.cx)}%`,
+                        top: `${py(co.spotlight.cy)}%`,
+                        width: `${pw(co.spotlight.rx * 2)}%`,
+                        height: `${ph(co.spotlight.ry * 2)}%`,
+                      }}
+                      title="Drag spotlight ring"
+                      onPointerDown={(e) =>
+                        startCalloutDrag(e, 'move-callout-ring', co.spotlight!.cx, co.spotlight!.cy)
+                      }
+                      onPointerMove={handleViewportPointerMove}
+                      onPointerUp={handleViewportPointerUp}
+                    >
+                      <div
+                        className="gizmo-scale-handle"
+                        title="Resize spotlight oval"
+                        onPointerDown={(e) =>
+                          startCalloutDrag(
+                            e,
+                            'scale-callout-ring',
+                            co.spotlight!.cx,
+                            co.spotlight!.cy,
+                            co.spotlight!.rx,
+                            co.spotlight!.ry
+                          )
+                        }
+                        onPointerMove={handleViewportPointerMove}
+                        onPointerUp={handleViewportPointerUp}
+                      />
+                    </div>
+                  )}
+                  {co.card && (
+                    <div
+                      className="callout-handle-card"
+                      style={{
+                        left: `${px(co.card.x)}%`,
+                        top: `${py(co.card.y)}%`,
+                        width: `${pw(co.card.w)}%`,
+                        height: `${ph(co.card.h)}%`,
+                      }}
+                      title="Drag callout card"
+                      onPointerDown={(e) =>
+                        startCalloutDrag(e, 'move-callout-card', co.card!.x, co.card!.y)
+                      }
+                      onPointerMove={handleViewportPointerMove}
+                      onPointerUp={handleViewportPointerUp}
+                    />
+                  )}
+                  {co.arrow && (
+                    <>
+                      <div
+                        className="callout-handle-dot"
+                        style={{ left: `${px(co.arrow.from[0])}%`, top: `${py(co.arrow.from[1])}%` }}
+                        title="Drag arrow tail"
+                        onPointerDown={(e) =>
+                          startCalloutDrag(e, 'move-callout-arrow-from', co.arrow!.from[0], co.arrow!.from[1])
+                        }
+                        onPointerMove={handleViewportPointerMove}
+                        onPointerUp={handleViewportPointerUp}
+                      />
+                      <div
+                        className="callout-handle-dot tip"
+                        style={{ left: `${px(co.arrow.to[0])}%`, top: `${py(co.arrow.to[1])}%` }}
+                        title="Drag arrow tip"
+                        onPointerDown={(e) =>
+                          startCalloutDrag(e, 'move-callout-arrow-to', co.arrow!.to[0], co.arrow!.to[1])
+                        }
+                        onPointerMove={handleViewportPointerMove}
+                        onPointerUp={handleViewportPointerUp}
+                      />
+                    </>
+                  )}
+                </>
+              );
+            })()}
+
+            {/* Lightweight On-Screen Transform Gizmo (Scale + Rotate handles, zero extra WebGL pass) */}
+            {gizmoVisible && selectedClip && (
+              <div
+                className="viewport-gizmo"
+                style={{
+                  left: `${gizmoCenterX}%`,
+                  top: `${gizmoCenterY}%`,
+                  transform: `translate(-50%, -50%) rotate(${gizmoRot}deg)`,
+                }}
+              >
+                <div className="gizmo-crosshair" />
+                {selectedClip.kind !== 'text' && (
+                  <div
+                    className="gizmo-rotate-handle"
+                    title="Drag to rotate (Shift snaps 15°)"
+                    onPointerDown={(e) => startGizmoDrag(e, 'rotate-video')}
+                    onPointerMove={handleViewportPointerMove}
+                    onPointerUp={handleViewportPointerUp}
+                  />
+                )}
+                <div
+                  className="gizmo-scale-handle"
+                  title={selectedClip.kind === 'text' ? 'Drag to resize font' : 'Drag to scale clip'}
+                  onPointerDown={(e) =>
+                    startGizmoDrag(e, selectedClip.kind === 'text' ? 'scale-text' : 'scale-video')
+                  }
+                  onPointerMove={handleViewportPointerMove}
+                  onPointerUp={handleViewportPointerUp}
+                />
+              </div>
+            )}
+          </div>
+        </div>
+
+        {/* Stereo dB Peak Meter */}
+        <div className="db-meter" title={`L: ${Math.round(meter.leftDb)} dB · R: ${Math.round(meter.rightDb)} dB`}>
+          <div className={`db-clip ${meter.clipping ? 'active' : ''}`} />
+          <div className="db-bars">
+            <div className="db-channel">
+              <div className="db-fill" style={{ height: `${dbToPct(meter.leftDb)}%` }} />
+            </div>
+            <div className="db-channel">
+              <div className="db-fill" style={{ height: `${dbToPct(meter.rightDb)}%` }} />
+            </div>
+          </div>
+          <span className="mono" style={{ fontSize: 9, color: 'var(--text-muted)' }}>
+            dB
+          </span>
+        </div>
+      </div>
+
+      {/* Tactile Transport Deck */}
+      <div className="transport-bar">
+        <div className="timecode-readout mono">
+          <span className="timecode-now">{formatTimecode(currentTimeSec, projectFps)}</span>
+          <span className="timecode-dur">/ {formatTimecode(totalDur, projectFps)}</span>
+        </div>
+
+        <div className="transport-controls">
+          <button className="icon-btn square" onClick={() => setCurrentTime(0)} title="Jump to Start (Home)">
+            <SkipBack size={14} />
+          </button>
+          <button className="icon-btn square" onClick={() => stepFrame(-1)} title="Previous Frame (Left)">
+            <ChevronLeft size={15} />
+          </button>
+          <button
+            className="icon-btn square mono"
+            onClick={() => shuttleStep(-1)}
+            title="Shuttle Reverse (J)"
+          >
+            J
+          </button>
+          <button
+            className="play-btn"
+            onClick={() => setPlaying(!isPlaying, isPlaying ? 0 : 1)}
+            title="Play / Pause (Space)"
+          >
+            {isPlaying ? <Pause size={15} /> : <Play size={15} style={{ marginLeft: 1 }} />}
+          </button>
+          <button
+            className="icon-btn square mono"
+            onClick={() => shuttleStep(1)}
+            title="Shuttle Forward (L)"
+          >
+            L
+          </button>
+          <button className="icon-btn square" onClick={() => stepFrame(1)} title="Next Frame (Right)">
+            <ChevronRight size={15} />
+          </button>
+          <button className="icon-btn square" onClick={() => setCurrentTime(totalDur)} title="Jump to End (End)">
+            <SkipForward size={14} />
+          </button>
+
+          <span className={`shuttle-chip mono ${shuttleRate !== 0 ? 'active' : ''}`}>
+            {shuttleRate === 0 ? '0x' : `${shuttleRate}x`}
+          </span>
+        </div>
+
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+          <span className="pill mono" title="Live WebGL2 Preview FPS">
+            {previewFps} FPS
+          </span>
+          <button
+            className={`icon-btn square ${showSafeZones ? 'active-cyan' : ''}`}
+            onClick={toggleSafeZones}
+            title="Toggle Action/Title Safe Guides"
+          >
+            <Frame size={14} />
+          </button>
+          <div className="segmented" role="group" aria-label="Preview quality">
+            {(['auto', 'full', 'half', 'quarter'] as PreviewScale[]).map((sc) => (
+              <button
+                key={sc}
+                className={previewScale === sc ? 'active' : ''}
+                style={{ minWidth: 36 }}
+                onClick={() => setPreviewScale(sc)}
+              >
+                {sc === 'auto' ? 'Auto' : sc === 'full' ? '1:1' : sc === 'half' ? '1/2' : '1/4'}
+              </button>
+            ))}
+          </div>
+        </div>
+      </div>
+      <ContextMenu menu={ctxMenu} onClose={() => setCtxMenu(null)} />
+    </section>
+  );
+};

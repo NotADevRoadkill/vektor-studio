@@ -1,0 +1,3048 @@
+#!/usr/bin/env node
+/**
+ * Vektor Studio MCP Server v0.3.0 (Stdio, JSON-RPC 2.0, zero external dependencies).
+ * Full Tier 1 & Tier 2 production suite tuned for Ryzen 3 5300U + Vega 6 (VCN 2.0) + 8 GB RAM:
+ * - Original-audio-guarded 1440p60 VP9 section download with exact PTS sync (<= 10ms)
+ * - Fast <2s RMS speech-valley & scream-beat analyzer
+ * - Native 2x-supersampled declarative graphics (pill-badge, freeze-callout, seam-divider)
+ * - Transactional batch timeline authoring (`vektor_apply_timeline`) with schema & caption linting
+ * - 1-click single-source 9:16 split-screen with pure-YUV `viewportMask` containment
+ * - 19 curated Meme/Gaming SFX + 5 loopable royalty-free BGM beds + Auto-Silence-Drop
+ * - Audit QC render profile (`720x1280@30fps <15MB`) & TikTok/Shorts safe-zone burn-in
+ */
+
+import fs from 'node:fs';
+import fsp from 'node:fs/promises';
+import path from 'node:path';
+import os from 'node:os';
+import crypto from 'node:crypto';
+import http from 'node:http';
+import { execFile, spawn } from 'node:child_process';
+import { promisify } from 'node:util';
+
+const execFileAsync = promisify(execFile);
+
+const WORKSPACE =
+  process.env.VEKTOR_WORKSPACE || 'C:\\Users\\alber\\Desktop\\Prototype Projects\\VideoEditor';
+const LOCAL_APP = process.env.LOCALAPPDATA || os.tmpdir();
+const RUNTIME_JSON = path.join(LOCAL_APP, 'com.vektor.studio', 'runtime.json');
+const SFX_ROOT = path.join(LOCAL_APP, 'com.vektor.studio', 'sfx');
+const BGM_ROOT = path.join(LOCAL_APP, 'com.vektor.studio', 'bgm');
+
+const AUDIO_EXTS = new Set(['mp3', 'flac', 'wav', 'aac', 'm4a', 'ogg', 'opus', 'wma', 'aiff']);
+const IMAGE_EXTS = new Set(['png', 'jpg', 'jpeg', 'webp', 'bmp', 'gif']);
+const SFX_SCHEMA_VERSION = 'v2';
+
+const ID_HYPE_KEYWORDS = new Set([
+  'anjir', 'anjay', 'anj', 'gila', 'kocak', 'ngakak', 'woy', 'woi', 'buset', 'buseh',
+  'astaga', 'astagfirullah', 'sumpah', 'parah', 'gokil', 'waduh', 'apaan', 'mati',
+  'tolong', 'kabur', 'aduh', 'anjrit', 'anjing', 'bangsat', 'cok', 'cuk', 'jancok',
+  'goblok', 'tolol', 'bego', 'dongo', 'setan', 'kampret', 'curang', 'bohong', 'digrab',
+  'dikeroyok', 'panik', 'clutch', 'gg', 'wtf', 'bro', 'bruh', 'bocil', 'menang',
+  'kalah', 'hancur', 'meledak', 'wkwk', 'wkwkwk', 'hah', 'lah', 'kaget', 'serius',
+  'mantap', 'goks', 'anjayy', 'gaji',
+]);
+
+const BUILTIN_SFX_SPECS = [
+  { id: 'vine-boom', name: 'Vine Boom', durationSec: 1.15, filter: "aevalsrc='0.92*sin(2*PI*(92*exp(-3.4*t)+34)*t)*exp(-3.2*t)+0.35*sin(2*PI*55*t)*exp(-4.5*t)':s=48000:d=1.15,lowpass=f=240,alimiter=limit=0.95" },
+  { id: 'sub-thud', name: 'Dry Sub Thud', durationSec: 0.42, filter: "aevalsrc='0.95*sin(2*PI*(78*exp(-11*t)+36)*t)*exp(-9.5*t)':s=48000:d=0.42,lowpass=f=180,alimiter=limit=0.95" },
+  { id: 'bass-drop', name: 'Bass Drop', durationSec: 1.4, filter: "aevalsrc='0.95*sin(2*PI*(110*exp(-2.2*t)+28)*t)*exp(-2.1*t)':s=48000:d=1.4,lowpass=f=180,alimiter=limit=0.95" },
+  { id: 'horror-sting', name: 'Horror Sting', durationSec: 1.35, filter: "aevalsrc='(0.42*sin(2*PI*440*t)+0.38*sin(2*PI*466.16*t)+0.28*sin(2*PI*932.3*t)+0.25*sin(2*PI*110*t))*min(1,t*18)*exp(-2.1*t)':s=48000:d=1.35,highpass=f=80,alimiter=limit=0.94" },
+  { id: 'camera-shutter', name: 'Camera Shutter', durationSec: 0.24, filter: "anoisesrc=color=white:r=48000:d=0.24:a=0.9,bandpass=f=2600:w=2200,aeval='val(0)*(exp(-85*t)+0.7*if(gt(t,0.065),exp(-95*(t-0.065)),0))':c=mono" },
+  { id: 'record-stop', name: 'Record Stop', durationSec: 0.58, filter: "aevalsrc='(0.60*sin(2*PI*(240*exp(-4.8*t)+40)*t)+0.28*sin(2*PI*(480*exp(-4.8*t)+80)*t))*exp(-3.4*t)':s=48000:d=0.58,lowpass=f=2400,alimiter=limit=0.92" },
+  { id: 'record-scratch', name: 'Record Scratch', durationSec: 0.42, filter: "aevalsrc='0.72*sin(2*PI*(420+320*sin(2*PI*18*t))*t)*exp(-4.5*t)':s=48000:d=0.42,highpass=f=320" },
+  { id: 'cricket-silence', name: 'Cricket Silence', durationSec: 1.5, filter: "aevalsrc='0.36*sin(2*PI*4200*t)*(0.5+0.5*sin(2*PI*38*t))*(between(t,0.05,0.28)+between(t,0.52,0.75)+between(t,1.00,1.24))':s=48000:d=1.5,bandpass=f=4200:w=900" },
+  { id: 'dramatic-slap', name: 'Dramatic Slap', durationSec: 0.34, filter: "anoisesrc=color=pink:r=48000:d=0.34:a=0.95,highpass=f=650,aeval='val(0)*exp(-22*t)':c=mono,alimiter=limit=0.95" },
+  { id: 'subtle-swoosh', name: 'Subtle Swoosh', durationSec: 0.38, filter: 'anoisesrc=color=pink:r=48000:d=0.38:a=0.55,bandpass=f=1100:w=700,afade=t=in:st=0:d=0.11,afade=t=out:st=0.16:d=0.22' },
+  { id: 'whoosh', name: 'Fast Whoosh', durationSec: 0.48, filter: 'anoisesrc=color=pink:r=48000:d=0.48:a=0.75,bandpass=f=750:w=550,afade=t=in:st=0:d=0.14,afade=t=out:st=0.22:d=0.26' },
+  { id: 'pop-click', name: 'Pop Click', durationSec: 0.14, filter: "aevalsrc='0.85*sin(2*PI*(620*exp(-24*t)+180)*t)*exp(-26*t)':s=48000:d=0.14" },
+  { id: 'ding', name: 'Bell Ding', durationSec: 0.75, filter: "aevalsrc='(0.65*sin(2*PI*1318*t)+0.25*sin(2*PI*2636*t)+0.12*sin(2*PI*3954*t))*exp(-5.2*t)':s=48000:d=0.75" },
+  { id: 'bleep-censor', name: 'Censor Bleep', durationSec: 0.45, filter: "aevalsrc='0.55*sin(2*PI*1000*t)':s=48000:d=0.45,afade=t=in:st=0:d=0.015,afade=t=out:st=0.42:d=0.03" },
+  { id: 'tension-swell', name: 'Cinematic Tension Swell', durationSec: 1.4, filter: "aevalsrc='(0.48*sin(2*PI*(55+28*t)*t)+0.30*sin(2*PI*(110+56*t)*t)+0.18*sin(2*PI*(165+84*t)*t))*pow(t/1.4,1.6)':s=48000:d=1.4,lowpass=f=900,afade=t=out:st=1.32:d=0.08" },
+  { id: 'riser', name: 'Tension Riser (Sub Swell)', durationSec: 1.25, filter: "aevalsrc='(0.46*sin(2*PI*(62+32*t)*t)+0.28*sin(2*PI*(124+64*t)*t)+0.16*sin(2*PI*(186+96*t)*t))*pow(t/1.25,1.5)':s=48000:d=1.25,lowpass=f=950,afade=t=out:st=1.18:d=0.07" },
+  { id: 'slide-whistle', name: 'Cartoon Slide Whistle', durationSec: 0.85, filter: "aevalsrc='0.52*sin(2*PI*(320+920*t*t)*t)*(t/0.85)':s=48000:d=0.85,afade=t=out:st=0.78:d=0.07" },
+  { id: 'glitch-zap', name: 'Glitch Zap', durationSec: 0.28, filter: "aevalsrc='0.68*sin(2*PI*(180+1400*mod(t*22,1))*t)*exp(-10*t)':s=48000:d=0.28,highpass=f=240,alimiter=limit=0.92" },
+  { id: 'bruh-horn', name: 'Dramatic Low Horn', durationSec: 1.1, filter: "aevalsrc='(0.55*sin(2*PI*73.4*t)+0.35*sin(2*PI*146.8*t)+0.25*sin(2*PI*220.2*t)+0.15*sin(2*PI*293.6*t))*min(1,t*25)*exp(-2.0*t)':s=48000:d=1.1,lowpass=f=680,alimiter=limit=0.94" },
+];
+
+const BUILTIN_BGM_SPECS = [
+  { id: 'cheeky-indo-meme', name: 'Cheeky Indo Meme', mood: 'playful', bpm: 120, durationSec: 16.0, filter: "aevalsrc='0.28*sin(2*PI*(130.81+32.7*lt(mod(t,2),1)+16.35*gt(mod(t,4),3))*t)*exp(-6*mod(t,0.5))+0.22*sin(2*PI*(523.25+64.0*floor(mod(t*4,4)))*t)*exp(-14*mod(t,0.25))+0.12*sin(2*PI*783.99*t)*exp(-18*mod(t+0.125,0.5))':s=48000:d=16,lowpass=f=3600,afade=t=in:st=0:d=0.05,afade=t=out:st=15.92:d=0.08,alimiter=limit=0.9" },
+  { id: 'tense-chase', name: 'Tense Horror Chase', mood: 'horror', bpm: 140, durationSec: 16.0, filter: "aevalsrc='0.36*sin(2*PI*(55.0+3.27*gt(mod(t,4),2))*t)*exp(-8*mod(t,0.2143))+0.18*sin(2*PI*220*t)*sin(2*PI*7*t)*0.5+0.14*sin(2*PI*233.08*t)*(0.5+0.5*sin(2*PI*3.5*t))':s=48000:d=16,lowpass=f=1800,afade=t=in:st=0:d=0.05,afade=t=out:st=15.92:d=0.08,alimiter=limit=0.9" },
+  { id: 'deadpan-elevator', name: 'Deadpan Elevator', mood: 'deadpan', bpm: 104, durationSec: 16.0, filter: "aevalsrc='(0.18*sin(2*PI*261.63*t)+0.14*sin(2*PI*329.63*t)+0.12*sin(2*PI*392.0*t)+0.10*sin(2*PI*493.88*t))*(0.55+0.45*exp(-5*mod(t,0.5769)))+0.20*sin(2*PI*130.81*t)*exp(-6*mod(t,1.1538))':s=48000:d=16,lowpass=f=2400,afade=t=in:st=0:d=0.08,afade=t=out:st=15.90:d=0.10,alimiter=limit=0.88" },
+  { id: 'sad-violin', name: 'Sad Dramatic Strings', mood: 'sad', bpm: 72, durationSec: 16.0, filter: "aevalsrc='(0.24*sin(2*PI*(220.0+2.4*sin(2*PI*5.2*t))*t)+0.18*sin(2*PI*(261.63+2.8*sin(2*PI*5.0*t))*t)+0.14*sin(2*PI*(329.63+3.0*sin(2*PI*5.4*t))*t)+0.12*sin(2*PI*110.0*t))*(0.7+0.3*sin(2*PI*0.125*t))':s=48000:d=16,lowpass=f=2100,afade=t=in:st=0:d=0.2,afade=t=out:st=15.75:d=0.25,alimiter=limit=0.88" },
+  { id: 'chill-lofi', name: 'Chill Lo-Fi Bed', mood: 'chill', bpm: 84, durationSec: 16.0, filter: "aevalsrc='(0.17*sin(2*PI*196.0*t)+0.14*sin(2*PI*246.94*t)+0.12*sin(2*PI*293.66*t)+0.10*sin(2*PI*349.23*t))*(0.65+0.35*exp(-3*mod(t,1.4286)))+0.26*sin(2*PI*(68*exp(-14*mod(t,0.7143))+38)*mod(t,0.7143))*exp(-10*mod(t,0.7143))':s=48000:d=16,lowpass=f=1900,afade=t=in:st=0:d=0.08,afade=t=out:st=15.90:d=0.10,alimiter=limit=0.88" },
+];
+
+const VALID_EASINGS = new Set(['linear', 'easeInOut', 'easeOut', 'easeOutBack']);
+const VALID_SHAKE_MODES = new Set(['smooth', 'impact-burst']);
+const VALID_LUTS = new Set(['none', 'teal-orange', 'kodak-2383', 'fuji-eterna', 'noir', 'warm-vintage', 'dramatic-bw', 'deep-fry', 'red-rage', 'custom']);
+const VALID_TRANSITIONS = new Set(['cross-dissolve', 'dip-black', 'dip-white', 'flash-white', 'wipe-left', 'wipe-right', 'slide-left', 'zoom']);
+const AV1_BLOCKED_IDS = new Set(['394', '395', '396', '397', '398', '399', '400', '401', '402', '571']);
+
+function findFirstExisting(candidates) {
+  for (const p of candidates) {
+    if (p && fs.existsSync(p)) return p;
+  }
+  return null;
+}
+
+function getBinaries() {
+  return {
+    vektorExe: findFirstExisting([
+      path.join(WORKSPACE, 'src-tauri', 'target', 'release', 'vektor.exe'),
+      path.join(LOCAL_APP, 'Vektor', 'vektor.exe'),
+      'C:\\Program Files\\Vektor\\vektor.exe',
+    ]),
+    renderCli: findFirstExisting([
+      path.join(WORKSPACE, 'src-tauri', 'target', 'release', 'bench_project.exe'),
+    ]),
+    ffmpeg: findFirstExisting([
+      path.join(WORKSPACE, 'tools', 'ffmpeg', 'ffmpeg.exe'),
+      path.join(LOCAL_APP, 'Vektor', 'ffmpeg', 'ffmpeg.exe'),
+    ]),
+    ffprobe: findFirstExisting([
+      path.join(WORKSPACE, 'tools', 'ffmpeg', 'ffprobe.exe'),
+      path.join(LOCAL_APP, 'Vektor', 'ffmpeg', 'ffprobe.exe'),
+    ]),
+    ytDlp: findFirstExisting([
+      path.join(WORKSPACE, 'tools', 'yt-dlp', 'yt-dlp.exe'),
+    ]),
+    whisperPython: findFirstExisting([
+      path.join(WORKSPACE, 'tools', '.venv-whisper', 'Scripts', 'python.exe'),
+    ]),
+    transcribeScript: findFirstExisting([
+      path.join(WORKSPACE, 'tools', 'transcribe.py'),
+    ]),
+  };
+}
+
+function resolveProjectPath(raw) {
+  if (!raw) throw new Error('projectPath is required');
+  return path.isAbsolute(raw) ? raw : path.resolve(WORKSPACE, raw);
+}
+
+function httpJsonRequest(port, method, urlPath, bodyObj = null, timeoutMs = 1500) {
+  return new Promise((resolve, reject) => {
+    const payload = bodyObj ? JSON.stringify(bodyObj) : null;
+    const req = http.request(
+      {
+        hostname: '127.0.0.1',
+        port,
+        path: urlPath,
+        method,
+        timeout: timeoutMs,
+        headers: payload
+          ? { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) }
+          : {},
+      },
+      (res) => {
+        let data = '';
+        res.on('data', (c) => (data += c));
+        res.on('end', () => resolve({ status: res.statusCode || 0, body: data }));
+      }
+    );
+    req.on('timeout', () => req.destroy(new Error('timeout')));
+    req.on('error', reject);
+    if (payload) req.write(payload);
+    req.end();
+  });
+}
+
+async function getLiveAppRuntime() {
+  try {
+    const raw = await fsp.readFile(RUNTIME_JSON, 'utf8');
+    const info = JSON.parse(raw);
+    if (!info.port || !info.token) return null;
+    const res = await httpJsonRequest(info.port, 'GET', `/api/status?token=${encodeURIComponent(info.token)}`);
+    if (res.status === 200) return { ...info, status: JSON.parse(res.body) };
+  } catch {
+    // not running
+  }
+  return null;
+}
+
+async function openProjectInApp(projectPath, launchIfClosed = true) {
+  const abs = resolveProjectPath(projectPath);
+  if (!fs.existsSync(abs)) throw new Error(`Project file not found: ${abs}`);
+  const live = await getLiveAppRuntime();
+  if (live) {
+    const res = await httpJsonRequest(
+      live.port,
+      'POST',
+      `/api/open-project?token=${encodeURIComponent(live.token)}`,
+      { path: abs }
+    );
+    if (res.status === 200) return { mode: 'hot-reloaded-live-window', pid: live.pid, projectPath: abs };
+  }
+  if (!launchIfClosed) return { mode: 'app-not-running', projectPath: abs };
+  const bins = getBinaries();
+  if (!bins.vektorExe) throw new Error('vektor.exe not found. Build the release binary first.');
+  const child = spawn(bins.vektorExe, [abs], { detached: true, stdio: 'ignore', windowsHide: false });
+  child.unref();
+  return { mode: 'launched-new-window', pid: child.pid, exe: bins.vektorExe, projectPath: abs };
+}
+
+async function probeMediaFile(filePath) {
+  const bins = getBinaries();
+  if (!bins.ffprobe) throw new Error('ffprobe.exe not found');
+  const abs = path.isAbsolute(filePath) ? filePath : path.resolve(WORKSPACE, filePath);
+  if (!fs.existsSync(abs)) throw new Error(`Media file not found: ${abs}`);
+
+  const { stdout } = await execFileAsync(
+    bins.ffprobe,
+    ['-v', 'quiet', '-print_format', 'json', '-show_format', '-show_streams', abs],
+    { windowsHide: true, maxBuffer: 8 * 1024 * 1024 }
+  );
+  const parsed = JSON.parse(stdout);
+  const streams = parsed.streams || [];
+  const fmt = parsed.format || {};
+  const ext = path.extname(abs).replace('.', '').toLowerCase();
+  const isImageExt = IMAGE_EXTS.has(ext);
+  const isAudioExt = AUDIO_EXTS.has(ext);
+
+  const audioStream = streams.find((s) => s.codec_type === 'audio') || null;
+  const videoStream = isAudioExt
+    ? null
+    : streams.find((s) => s.codec_type === 'video' && !(s.disposition && s.disposition.attached_pic === 1)) || null;
+
+  const hasVideo = Boolean(videoStream);
+  const hasAudio = Boolean(audioStream);
+  const mediaType = isImageExt ? 'image' : hasVideo ? 'video' : 'audio';
+
+  const parseFps = (s) => {
+    const raw = (s && (s.avg_frame_rate || s.r_frame_rate)) || '30/1';
+    const [n, d] = raw.split('/').map(Number);
+    return n > 0 && d > 0 ? Math.round((n / d) * 1000) / 1000 : 30;
+  };
+
+  const stat = await fsp.stat(abs);
+  const hash = crypto
+    .createHash('sha1')
+    .update(`${abs}|${stat.size}|${Math.floor(stat.mtimeMs)}`)
+    .digest('hex')
+    .slice(0, 16);
+
+  const width = videoStream ? Number(videoStream.width || 0) : 0;
+  const height = videoStream ? Number(videoStream.height || 0) : 0;
+  const fps = videoStream ? parseFps(videoStream) : 30;
+  const durationSec = isImageExt ? 5.0 : Number(fmt.duration || (videoStream && videoStream.duration) || 5.0);
+  const videoCodec = videoStream ? videoStream.codec_name || null : null;
+  const is4k = width >= 3000 || height >= 2000;
+  const isAv1 = videoCodec === 'av1';
+  const needsProxy = mediaType === 'video' && (is4k || isAv1 || width > 1920 || fps >= 50 || Number(fmt.bit_rate || 0) > 16_000_000);
+
+  return {
+    id: crypto.randomUUID(),
+    contentHash: hash,
+    path: abs,
+    name: path.basename(abs),
+    mediaType,
+    durationSec,
+    width,
+    height,
+    fps,
+    videoCodec,
+    pixFmt: videoStream ? videoStream.pix_fmt || null : null,
+    bitDepth: videoStream && String(videoStream.pix_fmt || '').includes('10') ? 10 : 8,
+    bitrateBps: Number(fmt.bit_rate || 0),
+    fileSizeBytes: stat.size,
+    audioCodec: audioStream ? audioStream.codec_name || null : null,
+    audioChannels: audioStream ? Number(audioStream.channels || 2) : 0,
+    sampleRate: audioStream ? Number(audioStream.sample_rate || 48000) : 0,
+    hasVideo,
+    hasAudio,
+    needsProxy,
+    isAv1,
+    is4k,
+    proxyStatus: 'none',
+    proxyProgress: 0,
+    proxyPath: null,
+    peaksFile: null,
+    spriteFile: null,
+    spriteMeta: null,
+  };
+}
+
+async function probeStreamStartPts(ffprobeBin, filePath) {
+  const { stdout } = await execFileAsync(
+    ffprobeBin,
+    ['-v', 'quiet', '-print_format', 'json', '-show_format', '-show_streams', filePath],
+    { windowsHide: true, maxBuffer: 4 * 1024 * 1024 }
+  );
+  const parsed = JSON.parse(stdout);
+  const streams = parsed.streams || [];
+  const vs = streams.find((s) => s.codec_type === 'video' && !(s.disposition && s.disposition.attached_pic === 1));
+  const as = streams.find((s) => s.codec_type === 'audio');
+  const vStart = vs && vs.start_time !== undefined ? parseFloat(vs.start_time) : 0;
+  const aStart = as && as.start_time !== undefined ? parseFloat(as.start_time) : 0;
+  const vDur = vs && vs.duration !== undefined ? parseFloat(vs.duration) : parseFloat(parsed.format?.duration || '0');
+  return {
+    vStart: Number.isFinite(vStart) ? vStart : 0,
+    aStart: Number.isFinite(aStart) ? aStart : 0,
+    vDur: Number.isFinite(vDur) ? vDur : 0,
+    formatDur: parseFloat(parsed.format?.duration || '0') || 0,
+  };
+}
+
+async function synthBatch(ffmpegBin, jobs, concurrency = 4) {
+  for (let i = 0; i < jobs.length; i += concurrency) {
+    const slice = jobs.slice(i, i + concurrency);
+    await Promise.all(
+      slice.map((j) =>
+        execFileAsync(
+          ffmpegBin,
+          ['-y', '-hide_banner', '-loglevel', 'error', '-f', 'lavfi', '-i', j.filter, '-ac', '2', '-ar', '48000', '-c:a', 'pcm_s16le', j.wavPath],
+          { windowsHide: true }
+        )
+      )
+    );
+  }
+}
+
+async function ensureAndListSfx() {
+  const bins = getBinaries();
+  if (!bins.ffmpeg) throw new Error('ffmpeg.exe not found');
+  const builtinDir = path.join(SFX_ROOT, 'builtin');
+  const customDir = path.join(SFX_ROOT, 'custom');
+  await fsp.mkdir(builtinDir, { recursive: true });
+  await fsp.mkdir(customDir, { recursive: true });
+
+  const stampPath = path.join(builtinDir, '.schema_version');
+  const curVer = await fsp.readFile(stampPath, 'utf8').catch(() => '');
+  if (curVer.trim() !== SFX_SCHEMA_VERSION) {
+    await fsp.rm(path.join(builtinDir, 'riser.wav'), { force: true }).catch(() => {});
+    await fsp.writeFile(stampPath, SFX_SCHEMA_VERSION, 'utf8');
+  }
+
+  const out = [];
+  const missing = [];
+  for (const spec of BUILTIN_SFX_SPECS) {
+    const wavPath = path.join(builtinDir, `${spec.id}.wav`);
+    if (!fs.existsSync(wavPath) || fs.statSync(wavPath).size < 128) {
+      missing.push({ filter: spec.filter, wavPath });
+    }
+    out.push({ id: spec.id, name: spec.name, category: 'builtin', path: wavPath, durationSec: spec.durationSec });
+  }
+  if (missing.length > 0) await synthBatch(bins.ffmpeg, missing, 4);
+
+  try {
+    const files = await fsp.readdir(customDir);
+    for (const f of files) {
+      const ext = path.extname(f).replace('.', '').toLowerCase();
+      if (!AUDIO_EXTS.has(ext)) continue;
+      const stem = path.basename(f, path.extname(f));
+      out.push({
+        id: `custom_${stem.toLowerCase().replace(/\s+/g, '_')}`,
+        name: stem,
+        category: 'custom',
+        path: path.join(customDir, f),
+        durationSec: 1.5,
+      });
+    }
+  } catch { /* ignore */ }
+  return { customFolder: customDir, count: out.length, assets: out };
+}
+
+async function ensureAndListBgm() {
+  const bins = getBinaries();
+  if (!bins.ffmpeg) throw new Error('ffmpeg.exe not found');
+  const builtinDir = path.join(BGM_ROOT, 'builtin');
+  const customDir = path.join(BGM_ROOT, 'custom');
+  await fsp.mkdir(builtinDir, { recursive: true });
+  await fsp.mkdir(customDir, { recursive: true });
+
+  const out = [];
+  const missing = [];
+  for (const spec of BUILTIN_BGM_SPECS) {
+    const wavPath = path.join(builtinDir, `${spec.id}.wav`);
+    if (!fs.existsSync(wavPath) || fs.statSync(wavPath).size < 1024) {
+      missing.push({ filter: spec.filter, wavPath });
+    }
+    out.push({
+      id: spec.id,
+      name: spec.name,
+      mood: spec.mood,
+      bpm: spec.bpm,
+      category: 'builtin',
+      path: wavPath,
+      durationSec: spec.durationSec,
+    });
+  }
+  if (missing.length > 0) await synthBatch(bins.ffmpeg, missing, 2);
+
+  try {
+    const files = await fsp.readdir(customDir);
+    for (const f of files) {
+      const ext = path.extname(f).replace('.', '').toLowerCase();
+      if (!AUDIO_EXTS.has(ext)) continue;
+      const stem = path.basename(f, path.extname(f));
+      out.push({
+        id: `custom_${stem.toLowerCase().replace(/\s+/g, '_')}`,
+        name: stem,
+        mood: 'custom',
+        bpm: 120,
+        category: 'custom',
+        path: path.join(customDir, f),
+        durationSec: 16.0,
+      });
+    }
+  } catch { /* ignore */ }
+  return { customFolder: customDir, count: out.length, assets: out };
+}
+
+function defaultTracks() {
+  return [
+    { id: 't1', name: 'T1', kind: 'text', order: 3, muted: false, solo: false, hidden: false, locked: false, volume: 1, pan: 0, autoSilenceDrop: false },
+    { id: 'v3', name: 'V3', kind: 'video', order: 2, muted: false, solo: false, hidden: false, locked: false, volume: 1, pan: 0, autoSilenceDrop: false },
+    { id: 'v2', name: 'V2', kind: 'video', order: 1, muted: false, solo: false, hidden: false, locked: false, volume: 1, pan: 0, autoSilenceDrop: false },
+    { id: 'v1', name: 'V1', kind: 'video', order: 0, muted: false, solo: false, hidden: false, locked: false, volume: 1, pan: 0, autoSilenceDrop: false },
+    { id: 'a1', name: 'A1', kind: 'audio', order: -1, muted: false, solo: false, hidden: false, locked: false, volume: 1, pan: 0, autoSilenceDrop: false },
+  ];
+}
+
+function defaultTransform() {
+  return {
+    x: 0, y: 0, scale: 1, rotation: 0, opacity: 1,
+    blendMode: 'normal', shake: 0, shakeMode: 'smooth', viewportMask: null,
+    cropTop: 0, cropBottom: 0, cropLeft: 0, cropRight: 0,
+  };
+}
+
+function defaultColorGrade() {
+  return {
+    exposure: 0, contrast: 0, saturation: 0, vibrance: 0, temperature: 0, tint: 0,
+    highlights: 0, shadows: 0, vignette: 0, lift: [0, 0, 0], gamma: [0, 0, 0], gain: [0, 0, 0],
+    lutId: 'none', customLutPath: null, customLutName: null,
+  };
+}
+
+function defaultChromaKey() {
+  return { enabled: false, color: '#00B140', similarity: 0.22, smoothness: 0.08, spill: 0.35 };
+}
+
+function defaultMask() {
+  return { shape: 'none', feather: 0.05, radius: 0.42, invert: false };
+}
+
+function defaultAudioFx() {
+  return { denoise: 0, highpassHz: 0, eqLowDb: 0, eqMidDb: 0, eqHighDb: 0, normalize: false };
+}
+
+function defaultCaptionStyle(preset = 'clean-auto') {
+  if (preset === 'hormozi-pop') return { preset, fontFamily: 'Impact', fontSize: 0, primaryColor: '#FFFFFF', highlightColor: '#FACC15', outlineColor: '#000000', yPosition: 0.76, uppercase: true };
+  if (preset === 'hyper-meme') return { preset, fontFamily: 'Impact', fontSize: 0, primaryColor: '#FFFFFF', highlightColor: '#FACC15', outlineColor: '#000000', yPosition: 0.74, uppercase: true };
+  if (preset === 'podcast-minimal') return { preset, fontFamily: 'Segoe UI', fontSize: 0, primaryColor: '#F8FAFC', highlightColor: '#22D3EE', outlineColor: '#000000', yPosition: 0.80, uppercase: false };
+  return { preset: 'clean-auto', fontFamily: 'Segoe UI', fontSize: 0, primaryColor: '#FFFFFF', highlightColor: '#FACC15', outlineColor: '#000000', yPosition: 0.80, uppercase: false };
+}
+
+function buildTextPreset(preset, content) {
+  const base = { content: content || 'VEKTOR STUDIO', fontFamily: 'Segoe UI', fontSize: 54, color: '#F8FAFC', bgColor: '#0A0C10', bgOpacity: 0.55, strokeColor: '#000000', strokeWidth: 0, letterSpacing: 0, x: 0.5, y: 0.82, bold: true, italic: false, align: 'center', animationIn: 'slide-up', animationOut: 'fade', animationDurationSec: 0.55 };
+  if (preset === 'kinetic-pop') return { ...base, content: content || 'BIG MOMENT', fontFamily: 'Impact', fontSize: 72, color: '#FBBF24', strokeColor: '#0A0C10', strokeWidth: 5, bgOpacity: 0, y: 0.5, animationIn: 'pop', animationOut: 'zoom-in', animationDurationSec: 0.45 };
+  if (preset === 'typewriter') return { ...base, content: content || 'SCENE 01 // 4K', fontFamily: 'Consolas', fontSize: 38, color: '#22D3EE', bgColor: '#080A0E', bgOpacity: 0.82, y: 0.78, animationIn: 'typewriter', animationOut: 'fade', animationDurationSec: 1.0 };
+  if (preset === 'lower-third') return { ...base, content: content || 'SPEAKER NAME', fontSize: 34, x: 0.08, y: 0.84, bgColor: '#FF5436', bgOpacity: 0.9, align: 'left', animationIn: 'slide-right', animationOut: 'slide-left', animationDurationSec: 0.45 };
+  if (preset === 'minimal') return { ...base, content: content || 'Chapter 01', fontFamily: 'Georgia', fontSize: 46, y: 0.5, bgOpacity: 0, italic: true, bold: false, animationIn: 'cinematic-reveal', animationOut: 'fade', animationDurationSec: 0.75 };
+  return { ...base, fontFamily: 'Bahnschrift', fontSize: 62, letterSpacing: 4, bgOpacity: 0.45, y: 0.5, animationIn: 'cinematic-reveal', animationOut: 'fade', animationDurationSec: 0.7 };
+}
+
+function uid(prefix) {
+  return `${prefix}_${crypto.randomBytes(4).toString('hex')}`;
+}
+
+function isIdEmphasis(word) {
+  const clean = String(word || '').replace(/[^a-zA-Z0-9]/g, '').toLowerCase();
+  if (ID_HYPE_KEYWORDS.has(clean)) return true;
+  if (String(word).endsWith('!') || String(word).endsWith('?')) return true;
+  return clean.length >= 3 && word === word.toUpperCase();
+}
+
+function groupWordsIntoCues(words, maxWords = 4, maxChars = 26) {
+  const cues = [];
+  let buf = [];
+  for (const w of words) {
+    const txt = String(w.word || '').trim();
+    if (!txt) continue;
+    if (buf.length > 0) {
+      const gap = w.startSec - buf[buf.length - 1].endSec;
+      const joinedLen = buf.reduce((s, x) => s + x.word.length + 1, 0) + txt.length;
+      const endsPunct = /[.!?]$/.test(buf[buf.length - 1].word);
+      if (buf.length >= maxWords || joinedLen > maxChars || gap > 0.48 || endsPunct) {
+        cues.push({
+          id: `cap_${cues.length + 1}`,
+          startSec: Math.round(buf[0].startSec * 1000) / 1000,
+          endSec: Math.round(Math.max(buf[buf.length - 1].endSec, buf[0].startSec + 0.14) * 1000) / 1000,
+          text: buf.map((x) => x.word).join(' '),
+          words: buf,
+        });
+        buf = [];
+      }
+    }
+    buf.push({
+      word: txt,
+      startSec: Math.round(w.startSec * 1000) / 1000,
+      endSec: Math.round(Math.max(w.endSec, w.startSec + 0.05) * 1000) / 1000,
+      emphasis: Boolean(w.emphasis ?? isIdEmphasis(txt)),
+    });
+  }
+  if (buf.length > 0) {
+    cues.push({
+      id: `cap_${cues.length + 1}`,
+      startSec: Math.round(buf[0].startSec * 1000) / 1000,
+      endSec: Math.round(Math.max(buf[buf.length - 1].endSec, buf[0].startSec + 0.14) * 1000) / 1000,
+      text: buf.map((x) => x.word).join(' '),
+      words: buf,
+    });
+  }
+  return cues;
+}
+
+function parseJson3Words(json3Obj, clipStartSec = 0, clipEndSec = Infinity) {
+  const events = json3Obj.events || [];
+  const words = [];
+  for (const ev of events) {
+    if (!Array.isArray(ev.segs) || ev.tStartMs === undefined) continue;
+    const baseSec = ev.tStartMs / 1000;
+    const evDur = (ev.dDurationMs || 1500) / 1000;
+    for (let i = 0; i < ev.segs.length; i++) {
+      const seg = ev.segs[i];
+      const raw = String(seg.utf8 || '').replace(/\n/g, ' ').trim();
+      if (!raw) continue;
+      const t0 = baseSec + (seg.tOffsetMs || 0) / 1000;
+      const nextSeg = ev.segs[i + 1];
+      const t1 = nextSeg && nextSeg.tOffsetMs !== undefined ? baseSec + nextSeg.tOffsetMs / 1000 : baseSec + evDur;
+      if (t1 < clipStartSec || t0 > clipEndSec) continue;
+      const parts = raw.split(/\s+/).filter(Boolean);
+      const step = Math.max(0.05, (t1 - t0) / Math.max(1, parts.length));
+      parts.forEach((p, pi) => {
+        const ws = Math.max(0, t0 + pi * step - clipStartSec);
+        const we = Math.max(ws + 0.05, Math.min(clipEndSec - clipStartSec, t0 + (pi + 1) * step - clipStartSec));
+        words.push({ word: p, startSec: ws, endSec: we, emphasis: isIdEmphasis(p) });
+      });
+    }
+  }
+  return words;
+}
+
+/**
+ * Built-in Caption Legibility, Vertical Collision & Safe-Zone Linter (Roadmap 2.5).
+ */
+function lintProjectCaptions(proj) {
+  const warnings = [];
+  const captions = [...(proj.captions || [])].sort((a, b) => (a.startSec || 0) - (b.startSec || 0));
+  const style = proj.captionStyle || defaultCaptionStyle('clean-auto');
+  const capY = style.yPosition ?? 0.78;
+  const isPortrait = (proj.height || 1080) > (proj.width || 1920);
+  const clips = proj.clips || [];
+
+  if (isPortrait && captions.length > 0 && (capY > 0.80 || capY < 0.12)) {
+    warnings.push({
+      code: 'SAFE_ZONE_INTRUSION',
+      timeSec: captions[0].startSec || 0,
+      message: `Caption yPosition (${Math.round(capY * 100)}%) intrudes into TikTok/Shorts UI zone (keep 12%–80%).`,
+    });
+  }
+
+  const cutTimes = [];
+  const overlays = [];
+  for (const c of clips) {
+    if (c.kind === 'video' || c.kind === 'image') {
+      if ((c.startSec || 0) > 0.05) cutTimes.push(c.startSec);
+      cutTimes.push((c.startSec || 0) + (c.durationSec || 0));
+    }
+    if (c.kind === 'text' && c.text) {
+      overlays.push({ clipId: c.id, startSec: c.startSec || 0, endSec: (c.startSec || 0) + (c.durationSec || 0), y: c.text.y ?? 0.5, label: c.name || 'Text' });
+    } else if (c.kind === 'graphic' && c.graphic?.template === 'pill-badge' && c.graphic.pill) {
+      overlays.push({ clipId: c.id, startSec: c.startSec || 0, endSec: (c.startSec || 0) + (c.durationSec || 0), y: c.graphic.pill.yPosition ?? 0.3833, label: c.name || 'Pill Badge' });
+    } else if (c.kind === 'graphic' && c.graphic?.template === 'freeze-callout' && c.graphic.callout) {
+      const co = c.graphic.callout;
+      const pr = co.panelRect;
+      const mapY = (ny) => (pr ? pr.y + ny * pr.h : ny);
+      const mapX = (nx) => (pr ? pr.x + nx * pr.w : nx);
+      if (co.card) {
+        overlays.push({ clipId: c.id, startSec: c.startSec || 0, endSec: (c.startSec || 0) + (c.durationSec || 0), y: mapY(co.card.y + co.card.h * 0.5), label: c.name || 'Callout Card' });
+        if (isPortrait) {
+          const bot = mapY(co.card.y + co.card.h);
+          const right = mapX(co.card.x + co.card.w);
+          if (bot > 0.80 || right > 0.86) {
+            warnings.push({
+              code: 'SAFE_ZONE_INTRUSION',
+              clipId: c.id,
+              timeSec: c.startSec || 0,
+              message: `Callout card "${c.name}" intrudes into TikTok/Shorts UI zone (bot=${Math.round(bot * 100)}%, right=${Math.round(right * 100)}%).`,
+            });
+          }
+        }
+      }
+      if (isPortrait && co.spotlight) {
+        const bot = mapY(co.spotlight.cy + co.spotlight.ry);
+        const right = mapX(co.spotlight.cx + co.spotlight.rx);
+        if (bot > 0.82 || right > 0.88) {
+          warnings.push({
+            code: 'SAFE_ZONE_INTRUSION',
+            clipId: c.id,
+            timeSec: c.startSec || 0,
+            message: `Spotlight oval "${c.name}" intrudes near TikTok/Shorts UI overlay (bot=${Math.round(bot * 100)}%, right=${Math.round(right * 100)}%).`,
+          });
+        }
+      }
+    }
+  }
+
+  for (let i = 0; i < captions.length; i++) {
+    const cue = captions[i];
+    const dur = (cue.endSec || 0) - (cue.startSec || 0);
+    if (dur < 0.85) {
+      warnings.push({
+        code: 'SHORT_CUE',
+        cueId: cue.id,
+        timeSec: cue.startSec,
+        message: `Cue "${cue.text}" is ${dur.toFixed(2)}s (< 0.85s) — flashes too quickly for cold viewers.`,
+      });
+    }
+    if (i + 1 < captions.length) {
+      const next = captions[i + 1];
+      if ((cue.endSec || 0) > (next.startSec || 0) + 0.01) {
+        warnings.push({
+          code: 'CAPTION_OVERLAP',
+          cueId: cue.id,
+          timeSec: next.startSec,
+          message: `Cue "${cue.text}" overlaps "${next.text}" by ${Math.round((cue.endSec - next.startSec) * 1000)}ms.`,
+        });
+      }
+    }
+    for (const ov of overlays) {
+      if ((cue.endSec || 0) > ov.startSec + 0.02 && (cue.startSec || 0) < ov.endSec - 0.02 && Math.abs(capY - ov.y) < 0.15) {
+        warnings.push({
+          code: 'PILL_CAPTION_OVERLAP',
+          cueId: cue.id,
+          clipId: ov.clipId,
+          timeSec: Math.max(cue.startSec || 0, ov.startSec),
+          message: `Caption "${cue.text}" (Y=${Math.round(capY * 100)}%) collides vertically with "${ov.label}" (Y=${Math.round(ov.y * 100)}%).`,
+        });
+      }
+    }
+    for (const w of cue.words || []) {
+      for (const cut of cutTimes) {
+        if (cut > w.startSec + 0.035 && cut < w.endSec - 0.035) {
+          warnings.push({
+            code: 'MID_WORD_CUT',
+            cueId: cue.id,
+            timeSec: cut,
+            message: `Visual cut at ${cut.toFixed(2)}s slices mid-word inside "${w.word}" (${w.startSec.toFixed(2)}s–${w.endSec.toFixed(2)}s).`,
+          });
+          break;
+        }
+      }
+    }
+  }
+  return warnings;
+}
+
+/**
+ * Selects optimal non-AV1 video format + guaranteed original-language (non-dubbed) audio format
+ * from `yt-dlp -J` metadata (Roadmap 1.1).
+ */
+function selectSafeVodFormats(info, { prefer1440p = true, audioLang = 'original' } = {}) {
+  const formats = Array.isArray(info.formats) ? info.formats : [];
+  const isDubbed = (f) => {
+    const note = String(f.format_note || '').toLowerCase();
+    const fmt = String(f.format || '').toLowerCase();
+    const url = String(f.url || '').toLowerCase();
+    return (
+      note.includes('dubbed') ||
+      fmt.includes('dubbed') ||
+      url.includes('acont=dubbed') ||
+      url.includes('dubbed-auto')
+    );
+  };
+  const isOriginalMarker = (f) => {
+    const note = String(f.format_note || '').toLowerCase();
+    const url = String(f.url || '').toLowerCase();
+    return note.includes('original') || url.includes('acont=original') || (Number(f.language_preference) || 0) >= 5;
+  };
+  const isAv1 = (f) => {
+    const vc = String(f.vcodec || '').toLowerCase();
+    return vc.startsWith('av01') || vc === 'av1' || AV1_BLOCKED_IDS.has(String(f.format_id || ''));
+  };
+
+  // 1. Video format: block AV1 on Vega 6 VCN 2.0; prefer 308 (1440p60 VP9) > VP9 <=1440p > 299 (1080p60 H264)
+  const maxH = prefer1440p ? 1440 : 1080;
+  const videoCandidates = formats.filter((f) => {
+    const vc = String(f.vcodec || '').toLowerCase();
+    if (!vc || vc === 'none' || isAv1(f)) return false;
+    const h = Number(f.height || 0);
+    return h > 0 && h <= maxH;
+  });
+
+  const scoreVideo = (f) => {
+    const id = String(f.format_id || '');
+    const vc = String(f.vcodec || '').toLowerCase();
+    const h = Number(f.height || 0);
+    const fps = Number(f.fps || 30);
+    const isVp9 = vc.startsWith('vp9') || vc.startsWith('vp09');
+    const isH264 = vc.startsWith('avc') || vc === 'h264';
+    let sc = 0;
+    if (prefer1440p && id === '308') sc += 50000;
+    if (!prefer1440p && id === '299') sc += 50000;
+    sc += h * 10 + fps * 20;
+    if (prefer1440p && isVp9 && h >= 1440) sc += 8000;
+    if (isH264) sc += prefer1440p ? 1500 : 8000;
+    else if (isVp9) sc += 2000;
+    if (!f.acodec || f.acodec === 'none') sc += 500; // prefer clean DASH video-only
+    sc += Math.min(500, (Number(f.tbr || 0) / 50));
+    return sc;
+  };
+  videoCandidates.sort((a, b) => scoreVideo(b) - scoreVideo(a));
+  const videoFmt = videoCandidates[0] || null;
+
+  // 2. Audio format: strictly reject `dubbed-auto` tracks!
+  const audioAll = formats.filter((f) => {
+    const ac = String(f.acodec || '').toLowerCase();
+    const vc = String(f.vcodec || '').toLowerCase();
+    return ac && ac !== 'none' && (!vc || vc === 'none');
+  });
+  const nonDubbed = audioAll.filter((f) => !isDubbed(f));
+  const pool = nonDubbed.length > 0 ? nonDubbed : audioAll;
+  const wantLang = String(audioLang || 'original').toLowerCase();
+  const vodLang = String(info.language || '').toLowerCase();
+
+  const scoreAudio = (f) => {
+    const lang = String(f.language || '').toLowerCase();
+    const ext = String(f.ext || '').toLowerCase();
+    const ac = String(f.acodec || '').toLowerCase();
+    const id = String(f.format_id || '');
+    let sc = 0;
+    if (!isDubbed(f)) sc += 50000;
+    if (wantLang === 'original') {
+      if (isOriginalMarker(f)) sc += 20000;
+      if (vodLang && lang && lang.startsWith(vodLang.split('-')[0])) sc += 8000;
+      if (!lang) sc += 4000; // single-audio videos have empty language = original
+    } else {
+      if (lang === wantLang || lang.startsWith(`${wantLang}-`)) sc += 25000;
+      if (isOriginalMarker(f)) sc += 6000;
+    }
+    if (ext === 'm4a' || ac.startsWith('mp4a')) sc += 2000; // clean MP4 mux compatibility (140-*)
+    else if (ac.includes('opus')) sc += 1500;
+    if (id.startsWith('140')) sc += 600;
+    sc += Math.min(500, Number(f.abr || f.tbr || 0));
+    return sc;
+  };
+  pool.sort((a, b) => scoreAudio(b) - scoreAudio(a));
+  const audioFmt = pool[0] || null;
+
+  return {
+    videoFmt,
+    audioFmt,
+    audioIsOriginal: audioFmt ? !isDubbed(audioFmt) : false,
+    audioLangDetected: audioFmt ? (audioFmt.language || info.language || 'original') : 'unknown',
+    rejectedDubbedCount: audioAll.length - nonDubbed.length,
+  };
+}
+
+/**
+ * Fast <2s, <50 MB RAM RMS Speech-Valley & Scream-Beat Analyzer (Roadmap 1.3).
+ * Streams raw mono 8 kHz f32le PCM directly from FFmpeg pipe:1 (1.9 MB for 60s!).
+ */
+async function analyzeBeatsFast(bins, opts) {
+  const tStart = Date.now();
+  const abs = path.isAbsolute(opts.mediaPath) ? opts.mediaPath : path.resolve(WORKSPACE, opts.mediaPath);
+  if (!fs.existsSync(abs)) throw new Error(`Media file not found: ${abs}`);
+
+  const startSec = Math.max(0, Number(opts.startSec ?? 0));
+  const endSec = opts.endSec !== undefined && opts.endSec !== null ? Number(opts.endSec) : null;
+  const windowMs = Math.max(10, Math.min(100, Number(opts.windowMs ?? 25)));
+  const minValleyMs = Math.max(20, Math.min(500, Number(opts.minValleyMs ?? 40)));
+  const sr = 8000;
+  const hopMs = 10;
+  const winSamples = Math.max(16, Math.round((sr * windowMs) / 1000));
+  const hopSamples = Math.max(8, Math.round((sr * hopMs) / 1000));
+
+  const ffArgs = ['-hide_banner', '-loglevel', 'error', '-nostdin'];
+  if (startSec > 0.005) ffArgs.push('-ss', startSec.toFixed(4));
+  ffArgs.push('-i', abs);
+  if (endSec !== null && endSec > startSec + 0.05) ffArgs.push('-t', (endSec - startSec).toFixed(4));
+  ffArgs.push('-vn', '-ac', '1', '-ar', String(sr), '-f', 'f32le', 'pipe:1');
+
+  const pcmBuf = await new Promise((resolve, reject) => {
+    const child = spawn(bins.ffmpeg, ffArgs, { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+    const chunks = [];
+    let errText = '';
+    child.stdout.on('data', (c) => chunks.push(c));
+    child.stderr.on('data', (c) => { if (errText.length < 2048) errText += c.toString(); });
+    child.on('error', reject);
+    child.on('close', (code) => {
+      if (code === 0) resolve(Buffer.concat(chunks));
+      else reject(new Error(`FFmpeg beat decode failed (${code}): ${errText.trim()}`));
+    });
+  });
+
+  const sampleCount = Math.floor(pcmBuf.byteLength / 4);
+  const samples = new Float32Array(pcmBuf.buffer, pcmBuf.byteOffset, sampleCount);
+  const analyzedDurSec = sampleCount / sr;
+
+  // Prefix sum of squares -> O(N) sliding window RMS in <5ms!
+  const prefixSq = new Float64Array(sampleCount + 1);
+  for (let i = 0; i < sampleCount; i++) {
+    const s = samples[i];
+    prefixSq[i + 1] = prefixSq[i] + s * s;
+  }
+
+  const frames = [];
+  const dbValues = [];
+  for (let pos = 0; pos + winSamples <= sampleCount; pos += hopSamples) {
+    const meanSq = (prefixSq[pos + winSamples] - prefixSq[pos]) / winSamples;
+    const rms = Math.sqrt(Math.max(1e-12, meanSq));
+    const db = Math.max(-72, 20 * Math.log10(rms));
+    const tCenter = startSec + (pos + winSamples * 0.5) / sr;
+    frames.push({ t: tCenter, db });
+    dbValues.push(db);
+  }
+
+  if (frames.length === 0) {
+    return { mediaPath: abs, analyzedDurationSec: analyzedDurSec, valleys: [], screamPeaks: [], speechSegments: [], elapsedMs: Date.now() - tStart };
+  }
+
+  const sortedDb = [...dbValues].sort((a, b) => a - b);
+  const pct = (q) => sortedDb[Math.min(sortedDb.length - 1, Math.max(0, Math.floor(sortedDb.length * q)))];
+  const floorDb = pct(0.15);
+  const medianDb = pct(0.50);
+  const speechDb = pct(0.85);
+  const dynamicRange = Math.max(4, speechDb - floorDb);
+  const valleyThreshDb =
+    opts.valleyThresholdDb !== undefined
+      ? Number(opts.valleyThresholdDb)
+      : Math.min(-18, floorDb + Math.min(8.5, dynamicRange * 0.34));
+  const screamProm = Number(opts.screamProminenceDb ?? 4.8);
+  const screamThreshDb = Math.max(speechDb + screamProm, pct(0.95));
+
+  // 1. Contiguous clean cut valleys (>= minValleyMs below valleyThreshDb)
+  const valleys = [];
+  let vStartIdx = -1;
+  for (let i = 0; i <= frames.length; i++) {
+    const below = i < frames.length && frames[i].db <= valleyThreshDb;
+    if (below && vStartIdx === -1) {
+      vStartIdx = i;
+    } else if (!below && vStartIdx !== -1) {
+      const vEndIdx = i - 1;
+      const sT = frames[vStartIdx].t - hopMs / 2000;
+      const eT = frames[vEndIdx].t + hopMs / 2000;
+      const durMs = Math.round((eT - sT) * 1000);
+      if (durMs >= minValleyMs) {
+        let minDb = 0;
+        let minT = (sT + eT) * 0.5;
+        for (let k = vStartIdx; k <= vEndIdx; k++) {
+          if (frames[k].db < minDb) {
+            minDb = frames[k].db;
+            minT = frames[k].t;
+          }
+        }
+        valleys.push({
+          startSec: Math.round(sT * 1000) / 1000,
+          endSec: Math.round(eT * 1000) / 1000,
+          midSec: Math.round(minT * 1000) / 1000,
+          durationMs: durMs,
+          minRmsDb: Math.round(minDb * 10) / 10,
+          depthDb: Math.round((speechDb - minDb) * 10) / 10,
+          quality: durMs >= 90 && speechDb - minDb >= 10 ? 'clean' : 'tight',
+        });
+      }
+      vStartIdx = -1;
+    }
+  }
+
+  // Also capture ultra-tight local speech dips (>= 25ms) between loud words if dense speech
+  if (valleys.length < 4 && frames.length > 10) {
+    for (let i = 3; i < frames.length - 3; i++) {
+      const cur = frames[i].db;
+      const leftMax = Math.max(frames[i - 3].db, frames[i - 2].db, frames[i - 1].db);
+      const rightMax = Math.max(frames[i + 1].db, frames[i + 2].db, frames[i + 3].db);
+      const dip = Math.min(leftMax, rightMax) - cur;
+      if (dip >= 6.5 && !valleys.some((v) => Math.abs(v.midSec - frames[i].t) < 0.08)) {
+        valleys.push({
+          startSec: Math.round((frames[i].t - 0.02) * 1000) / 1000,
+          endSec: Math.round((frames[i].t + 0.02) * 1000) / 1000,
+          midSec: Math.round(frames[i].t * 1000) / 1000,
+          durationMs: 40,
+          minRmsDb: Math.round(cur * 10) / 10,
+          depthDb: Math.round(dip * 10) / 10,
+          quality: 'micro-dip',
+        });
+      }
+    }
+    valleys.sort((a, b) => a.midSec - b.midSec);
+  }
+
+  // 2. Scream / Loudness Peaks (separated by >= 0.75s)
+  const rawPeaks = [];
+  for (let i = 1; i < frames.length - 1; i++) {
+    if (frames[i].db >= screamThreshDb && frames[i].db >= frames[i - 1].db && frames[i].db >= frames[i + 1].db) {
+      rawPeaks.push(frames[i]);
+    }
+  }
+  rawPeaks.sort((a, b) => b.db - a.db);
+  const screamPeaks = [];
+  for (const pk of rawPeaks) {
+    if (screamPeaks.some((p) => Math.abs(p.peakSec - pk.t) < 0.75)) continue;
+    const prom = pk.db - medianDb;
+    screamPeaks.push({
+      peakSec: Math.round(pk.t * 1000) / 1000,
+      peakRmsDb: Math.round(pk.db * 10) / 10,
+      prominenceDb: Math.round(prom * 10) / 10,
+      suggestedFx: prom >= 10 ? 'red-rage+impact-burst-shake' : 'punch-zoom+impact-burst-shake',
+    });
+    if (screamPeaks.length >= 12) break;
+  }
+  screamPeaks.sort((a, b) => a.peakSec - b.peakSec);
+
+  // 3. Contiguous speech bursts
+  const speechSegments = [];
+  let spStart = null;
+  for (let i = 0; i < frames.length; i++) {
+    const speaking = frames[i].db > valleyThreshDb;
+    if (speaking && spStart === null) spStart = frames[i].t;
+    if ((!speaking || i === frames.length - 1) && spStart !== null) {
+      const spEnd = frames[i].t;
+      if (spEnd - spStart >= 0.12) {
+        speechSegments.push({ startSec: Math.round(spStart * 1000) / 1000, endSec: Math.round(spEnd * 1000) / 1000 });
+      }
+      spStart = null;
+    }
+  }
+
+  // 4. Optional word-window alignment from YouTube json3 or local json3Path (snapping cuts to nearest valley!)
+  let wordWindows = null;
+  let subtitleSource = null;
+  const snapToValley = (t) => {
+    let best = null;
+    let bestDist = 0.16;
+    for (const v of valleys) {
+      const d = Math.abs(v.midSec - t);
+      if (d < bestDist) {
+        bestDist = d;
+        best = v.midSec;
+      }
+    }
+    return best;
+  };
+
+  if (opts.json3Path && fs.existsSync(resolveProjectPath(opts.json3Path))) {
+    const j3 = JSON.parse(await fsp.readFile(resolveProjectPath(opts.json3Path), 'utf8'));
+    const vodOffset = Number(opts.clipStartVodSec ?? 0);
+    const words = parseJson3Words(j3, vodOffset + startSec, vodOffset + startSec + analyzedDurSec);
+    wordWindows = words.map((w) => ({
+      ...w,
+      startSec: Math.round((w.startSec + startSec) * 1000) / 1000,
+      endSec: Math.round((w.endSec + startSec) * 1000) / 1000,
+      snappedCutAfterSec: snapToValley(w.endSec + startSec),
+    }));
+    subtitleSource = 'local-json3';
+  } else if (opts.youtubeUrl && bins.ytDlp) {
+    const tmpSub = path.join(os.tmpdir(), `vektor_beats_sub_${Date.now()}`);
+    await fsp.mkdir(tmpSub, { recursive: true });
+    try {
+      for (const subLang of ['id', 'en']) {
+        try {
+          await execFileAsync(
+            bins.ytDlp,
+            ['--skip-download', '--write-subs', '--write-auto-subs', '--sub-langs', subLang, '--sub-format', 'json3', '--no-warnings', '-o', path.join(tmpSub, 'sub'), opts.youtubeUrl],
+            { windowsHide: true, timeout: 45_000 }
+          );
+          if ((await fsp.readdir(tmpSub)).some((f) => f.endsWith('.json3'))) break;
+        } catch { /* try next */ }
+      }
+      const files = (await fsp.readdir(tmpSub)).filter((f) => f.endsWith('.json3'));
+      const chosen = files.find((f) => f.includes('.id')) || files[0];
+      if (chosen) {
+        const j3 = JSON.parse(await fsp.readFile(path.join(tmpSub, chosen), 'utf8'));
+        const vodOffset = Number(opts.clipStartVodSec ?? 0);
+        const words = parseJson3Words(j3, vodOffset + startSec, vodOffset + startSec + analyzedDurSec);
+        wordWindows = words.map((w) => ({
+          ...w,
+          startSec: Math.round((w.startSec + startSec) * 1000) / 1000,
+          endSec: Math.round((w.endSec + startSec) * 1000) / 1000,
+          snappedCutAfterSec: snapToValley(w.endSec + startSec),
+        }));
+        subtitleSource = `youtube-json3 (${chosen})`;
+      }
+    } catch { /* optional */ }
+    finally {
+      await fsp.rm(tmpSub, { recursive: true, force: true }).catch(() => {});
+    }
+  } else if (opts.useWhisperTiny && bins.whisperPython && bins.transcribeScript) {
+    try {
+      const { stdout } = await execFileAsync(
+        bins.whisperPython,
+        [bins.transcribeScript, abs, '--model', 'tiny', '--language', 'id', '--max-words', '3'],
+        { windowsHide: true, timeout: 45_000, maxBuffer: 8 * 1024 * 1024 }
+      );
+      const res = JSON.parse(stdout);
+      const flatWords = (res.cues || []).flatMap((c) => c.words || []);
+      wordWindows = flatWords.map((w) => ({ ...w, snappedCutAfterSec: snapToValley(w.endSec) }));
+      subtitleSource = 'faster-whisper-tiny';
+    } catch { /* optional timeout fallback */ }
+  }
+
+  return {
+    mediaPath: abs,
+    windowMs,
+    analyzedRangeSec: [startSec, Math.round((startSec + analyzedDurSec) * 1000) / 1000],
+    audioProfileDb: {
+      ambientFloorDb: Math.round(floorDb * 10) / 10,
+      medianDb: Math.round(medianDb * 10) / 10,
+      speechRefDb: Math.round(speechDb * 10) / 10,
+      valleyThresholdDb: Math.round(valleyThreshDb * 10) / 10,
+      screamThresholdDb: Math.round(screamThreshDb * 10) / 10,
+    },
+    valleyCount: valleys.length,
+    valleys: valleys.slice(0, 80),
+    screamPeaks,
+    speechSegmentCount: speechSegments.length,
+    speechSegments: speechSegments.slice(0, 60),
+    subtitleSource,
+    wordWindows: wordWindows ? wordWindows.slice(0, 200) : undefined,
+    elapsedMs: Date.now() - tStart,
+    memoryRssMb: Math.round(process.memoryUsage().rss / (1024 * 1024)),
+  };
+}
+
+/**
+ * Computes exact crop + scale + position + viewportMask so a source sub-rect `(rx, ry, rw, rh)`
+ * covers a 9:16 split-screen panel `(px, py, pw, ph)` with ZERO intermediate FFmpeg pre-crop encodes!
+ */
+function computeSplitPanelTransform(srcW, srcH, outW, outH, srcRect, panelRect, extraZoom = 1.0) {
+  const rx = Math.max(0, Math.min(0.92, srcRect.x));
+  const ry = Math.max(0, Math.min(0.92, srcRect.y));
+  const rw = Math.max(0.06, Math.min(1 - rx, srcRect.w));
+  const rh = Math.max(0.06, Math.min(1 - ry, srcRect.h));
+
+  const cropLeft = Math.round(rx * 10000) / 10000;
+  const cropRight = Math.round(Math.max(0, 1 - rx - rw) * 10000) / 10000;
+  const cropTop = Math.round(ry * 10000) / 10000;
+  const cropBottom = Math.round(Math.max(0, 1 - ry - rh) * 10000) / 10000;
+
+  const cw = Math.max(16, srcW * rw);
+  const ch = Math.max(16, srcH * rh);
+  const baseFit = Math.min(outW / cw, outH / ch);
+  const fitW = cw * baseFit;
+  const fitH = ch * baseFit;
+  const panelW = outW * panelRect.w;
+  const panelH = outH * panelRect.h;
+  const coverScale = Math.max(panelW / fitW, panelH / fitH) * Math.max(1.0, extraZoom);
+
+  const tx = (panelRect.x + panelRect.w * 0.5 - 0.5) * 2;
+  const ty = (panelRect.y + panelRect.h * 0.5 - 0.5) * 2;
+
+  return {
+    ...defaultTransform(),
+    x: Math.round(tx * 10000) / 10000,
+    y: Math.round(ty * 10000) / 10000,
+    scale: Math.round(coverScale * 10000) / 10000,
+    cropTop,
+    cropBottom,
+    cropLeft,
+    cropRight,
+    viewportMask: {
+      x: Math.round(panelRect.x * 10000) / 10000,
+      y: Math.round(panelRect.y * 10000) / 10000,
+      w: Math.round(panelRect.w * 10000) / 10000,
+      h: Math.round(panelRect.h * 10000) / 10000,
+    },
+  };
+}
+
+async function readProject(projectPath) {
+  const abs = resolveProjectPath(projectPath);
+  const raw = await fsp.readFile(abs, 'utf8');
+  return { abs, proj: JSON.parse(raw) };
+}
+
+async function writeProjectAtomic(abs, proj) {
+  const tmp = `${abs}.tmp_${process.pid}`;
+  await fsp.mkdir(path.dirname(abs), { recursive: true });
+  await fsp.writeFile(tmp, JSON.stringify(proj, null, 2), 'utf8');
+  await fsp.rename(tmp, abs);
+}
+
+function applyMagneticV1(clips) {
+  const v1 = clips.filter((c) => c.trackId === 'v1').sort((a, b) => a.startSec - b.startSec);
+  const deltas = new Map();
+  let cur = 0;
+  for (const c of v1) {
+    const d = cur - c.startSec;
+    if (Math.abs(d) > 1e-5) deltas.set(c.id, d);
+    cur += c.durationSec;
+  }
+  return clips.map((c) => {
+    if (deltas.has(c.id)) return { ...c, startSec: Math.max(0, c.startSec + deltas.get(c.id)) };
+    if (c.linkedToClipId && deltas.has(c.linkedToClipId)) {
+      return { ...c, startSec: Math.max(0, c.startSec + deltas.get(c.linkedToClipId)) };
+    }
+    return c;
+  });
+}
+
+function normalizeClipObject(raw, mediaList, warnings) {
+  const kind = raw.kind || 'video';
+  let mediaId = raw.mediaId ?? null;
+  let resolvedAsset = mediaId ? mediaList.find((m) => m.id === mediaId) : null;
+
+  if (!resolvedAsset && raw.mediaPath) {
+    const absM = path.isAbsolute(raw.mediaPath) ? raw.mediaPath : path.resolve(WORKSPACE, raw.mediaPath);
+    resolvedAsset = mediaList.find((m) => m.path.toLowerCase() === absM.toLowerCase());
+    if (resolvedAsset) mediaId = resolvedAsset.id;
+  }
+  if (!resolvedAsset && raw.mediaName) {
+    const nm = String(raw.mediaName).toLowerCase();
+    resolvedAsset = mediaList.find((m) => m.name.toLowerCase() === nm || path.basename(m.path).toLowerCase() === nm);
+    if (resolvedAsset) mediaId = resolvedAsset.id;
+  }
+
+  if (['video', 'audio', 'image'].includes(kind) && !resolvedAsset) {
+    throw new Error(`Clip "${raw.id || raw.name || kind}" references missing media (${raw.mediaId || raw.mediaName || raw.mediaPath})`);
+  }
+
+  const startSec = Math.max(0, Number(raw.startSec ?? 0));
+  const speed = Math.max(0.25, Math.min(4.0, Number(raw.speed ?? 1)));
+  const sourceInSec = Math.max(0, Number(raw.sourceInSec ?? 0));
+  const sourceDurationSec = resolvedAsset ? Math.max(0.25, resolvedAsset.durationSec) : Number(raw.sourceDurationSec ?? 600);
+  const durationSec = Math.max(0.05, Number(raw.durationSec ?? (resolvedAsset ? resolvedAsset.durationSec : 3.0)));
+
+  if (resolvedAsset && ['video', 'audio'].includes(kind) && sourceInSec + durationSec * speed > resolvedAsset.durationSec + 0.15) {
+    warnings.push(`Clip "${raw.id || raw.name}" exceeds source media duration (${(sourceInSec + durationSec * speed).toFixed(2)}s > ${resolvedAsset.durationSec.toFixed(2)}s).`);
+  }
+
+  const tr = { ...defaultTransform(), ...(raw.transform || {}) };
+  if (tr.shakeMode && !VALID_SHAKE_MODES.has(tr.shakeMode)) {
+    warnings.push(`Clip "${raw.id || raw.name}" unknown shakeMode "${tr.shakeMode}", defaulting to "smooth".`);
+    tr.shakeMode = 'smooth';
+  }
+  const color = { ...defaultColorGrade(), ...(raw.color || {}) };
+  if (color.lutId && !VALID_LUTS.has(color.lutId)) {
+    warnings.push(`Clip "${raw.id || raw.name}" unknown lutId "${color.lutId}", defaulting to "none".`);
+    color.lutId = 'none';
+  }
+
+  const keyframes = {};
+  for (const [prop, list] of Object.entries(raw.keyframes || {})) {
+    if (!Array.isArray(list) || list.length === 0) continue;
+    keyframes[prop] = list
+      .map((k) => {
+        const easing = VALID_EASINGS.has(k.easing) ? k.easing : 'easeInOut';
+        return { id: k.id || uid('kf'), timeOffsetSec: Number(k.timeOffsetSec), value: Number(k.value), easing };
+      })
+      .sort((a, b) => a.timeOffsetSec - b.timeOffsetSec);
+  }
+
+  const validateTrans = (t) => {
+    if (!t || !t.kind) return null;
+    if (!VALID_TRANSITIONS.has(t.kind)) {
+      warnings.push(`Clip "${raw.id || raw.name}" unknown transition "${t.kind}", ignored.`);
+      return null;
+    }
+    return { kind: t.kind, durationSec: Math.max(0.05, Number(t.durationSec ?? 0.35)) };
+  };
+
+  return {
+    id: raw.id || uid(kind === 'graphic' ? 'gfx' : kind === 'text' ? 'txt' : 'clip'),
+    trackId: raw.trackId || (kind === 'audio' ? 'a1' : kind === 'text' ? 't1' : kind === 'graphic' ? 'v3' : 'v1'),
+    mediaId,
+    kind,
+    name: raw.name || (resolvedAsset ? resolvedAsset.name : kind === 'graphic' ? (raw.graphic?.template || 'Graphic') : 'Clip'),
+    startSec,
+    durationSec,
+    sourceInSec,
+    sourceDurationSec,
+    speed,
+    volume: raw.volume !== undefined ? Number(raw.volume) : 1,
+    muted: raw.muted !== undefined ? Boolean(raw.muted) : ['text', 'adjustment', 'graphic'].includes(kind),
+    fadeInSec: Math.max(0, Number(raw.fadeInSec ?? 0)),
+    fadeOutSec: Math.max(0, Number(raw.fadeOutSec ?? 0)),
+    linkedToClipId: raw.linkedToClipId ?? null,
+    transform: tr,
+    color,
+    keyframes,
+    chromaKey: { ...defaultChromaKey(), ...(raw.chromaKey || {}) },
+    mask: { ...defaultMask(), ...(raw.mask || {}) },
+    audioFx: { ...defaultAudioFx(), ...(raw.audioFx || {}) },
+    transitionIn: validateTrans(raw.transitionIn),
+    transitionOut: validateTrans(raw.transitionOut),
+    text: raw.text ? { ...buildTextPreset('title'), ...raw.text } : null,
+    graphic: raw.graphic || null,
+  };
+}
+
+const TOOLS = [
+  {
+    name: 'vektor_status',
+    description: 'Check Vektor binaries (vektor.exe, bench_project.exe, ffmpeg, yt-dlp, faster-whisper), live running app status, and workspace .vektor projects.',
+    inputSchema: { type: 'object', properties: {} },
+  },
+  {
+    name: 'vektor_open_in_app',
+    description: 'Open or live hot-reload a .vektor project directly inside the Vektor desktop app.',
+    inputSchema: { type: 'object', properties: { projectPath: { type: 'string' } }, required: ['projectPath'] },
+  },
+  {
+    name: 'vektor_probe_media',
+    description: 'Probe a local video/audio/image file with bundled ffprobe.',
+    inputSchema: { type: 'object', properties: { filePath: { type: 'string' } }, required: ['filePath'] },
+  },
+  {
+    name: 'vektor_inspect_project',
+    description: 'Read and summarize a .vektor project (resolution, aspect, backgroundFill, captionStyle, media, tracks, clips, graphics, viewportMask, keyframes, captions, lint warnings).',
+    inputSchema: { type: 'object', properties: { projectPath: { type: 'string' } }, required: ['projectPath'] },
+  },
+  {
+    name: 'vektor_create_project',
+    description: 'Create a new .vektor project file (supports 9:16 Shorts, 16:9, blur background fill, caption presets, auto-probing mediaPaths).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        projectPath: { type: 'string' },
+        name: { type: 'string' },
+        width: { type: 'number' },
+        height: { type: 'number' },
+        fps: { type: 'number' },
+        backgroundFill: { type: 'string', enum: ['black', 'blur'] },
+        captionPreset: { type: 'string', enum: ['clean-auto', 'hormozi-pop', 'hyper-meme', 'podcast-minimal'] },
+        mediaPaths: { type: 'array', items: { type: 'string' } },
+        openInApp: { type: 'boolean' },
+      },
+      required: ['projectPath'],
+    },
+  },
+  {
+    name: 'vektor_set_sequence',
+    description: 'Configure sequence resolution/aspect preset (9:16, 16:9, 1:1, 4:5), fps, and backgroundFill (black or blur).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        projectPath: { type: 'string' },
+        aspectPreset: { type: 'string', enum: ['9:16', '16:9', '1:1', '4:5'] },
+        width: { type: 'number' },
+        height: { type: 'number' },
+        fps: { type: 'number' },
+        backgroundFill: { type: 'string', enum: ['black', 'blur'] },
+        reloadInApp: { type: 'boolean' },
+      },
+      required: ['projectPath'],
+    },
+  },
+  {
+    name: 'vektor_apply_timeline',
+    description: 'Transactional batch timeline editor (Roadmap 1.4): author or revise an entire multi-track project (sequence, mediaPaths, tracks, clips, graphics, keyframes, captions, captionStyle) in ONE schema-validated atomic MCP call with automatic mediaName->mediaId resolution, caption/safe-zone linting, and live hot-reload.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        projectPath: { type: 'string' },
+        name: { type: 'string' },
+        mode: { type: 'string', enum: ['replace', 'patch'], description: 'Default "patch". "replace" replaces tracks/clips/captions supplied; "patch" upserts by clip/track id.' },
+        sequence: { type: 'object', description: '{ width?, height?, fps?, aspectPreset?, backgroundFill? }' },
+        mediaPaths: { type: 'array', items: { type: 'string' }, description: 'Optional local file paths to probe & register before resolving clips.' },
+        tracks: { type: 'array', items: { type: 'object' } },
+        clips: { type: 'array', items: { type: 'object' }, description: 'Each clip may reference mediaId, mediaName, or mediaPath.' },
+        captions: { type: 'array', items: { type: 'object' } },
+        captionPreset: { type: 'string', enum: ['clean-auto', 'hormozi-pop', 'hyper-meme', 'podcast-minimal'] },
+        captionStyle: { type: 'object' },
+        reloadInApp: { type: 'boolean' },
+      },
+      required: ['projectPath'],
+    },
+  },
+  {
+    name: 'vektor_setup_splitscreen',
+    description: '1-Click 9:16 Streamer Split-Screen Preset (Roadmap 1.5): configures V1 (facecam panel) + V2 (native 1:1 gameplay panel) + optional V3 gold seam divider directly from a SINGLE 1440p/1080p source using pure-YUV viewportMask containment (ZERO intermediate pre-crop MP4 encodes, ONE shared D3D11VA hardware decode!).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        projectPath: { type: 'string' },
+        mediaPath: { type: 'string', description: 'Single 1440p/1080p VOD section file.' },
+        facecamRect: { type: 'object', description: 'Normalized source rect { x, y, w, h } (0..1). Defaults from facecamCorner.' },
+        gameplayRect: { type: 'object', description: 'Normalized source rect { x, y, w, h } (0..1). Defaults to sharp center gameplay cropping out top HUD.' },
+        facecamCorner: { type: 'string', enum: ['top-left', 'top-right', 'bottom-left', 'bottom-right'] },
+        splitRatio: { type: 'number', description: 'Top facecam fraction of 1920px height (default 0.3833 = 736px facecam / 1184px gameplay).' },
+        facecamZoom: { type: 'number', description: 'Optional extra facecam zoom inside panel (default 1.0).' },
+        seamDivider: { description: 'Object { heightPx?: 4, color?: "#FACC15", shadowPx?: 4 } or false to disable.' },
+        startSec: { type: 'number' },
+        durationSec: { type: 'number' },
+        sourceInSec: { type: 'number' },
+        fps: { type: 'number' },
+        reloadInApp: { type: 'boolean' },
+      },
+      required: ['projectPath', 'mediaPath'],
+    },
+  },
+  {
+    name: 'vektor_add_graphic',
+    description: 'Add a native declarative 2x-supersampled cached graphic clip (Roadmap 1.2) — replaces external Python Pillow scripts! Supports "pill-badge" (with easeOutBack bounce pop-in), "freeze-callout" (spotlight vignette + glowing oval + directional arrow + dark accent card, draggable live in vektor.exe), and "seam-divider".',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        projectPath: { type: 'string' },
+        template: { type: 'string', enum: ['pill-badge', 'freeze-callout', 'seam-divider'] },
+        trackId: { type: 'string', description: 'Defaults to "v3" (auto-created above V2).' },
+        startSec: { type: 'number' },
+        durationSec: { type: 'number' },
+        name: { type: 'string' },
+        pill: { type: 'object', description: '{ segments: [{ text, color }], bgColor?, borderColor?, glowColor?, yPosition, xPosition?, fontSize?, popInAnim?: true }' },
+        callout: { type: 'object', description: '{ sourceClipId?, freezeAtSec?, spotlight?: { cx, cy, rx, ry, dimAlpha }, ring?: { color, glowColor?, widthPx? }, card?: { x, y, w, h, accentColor, lines: [{ text, color, size? }] }, arrow?: { from: [x,y], to: [x,y], color, widthPx? }, panelRect?: { x, y, w, h } }' },
+        divider: { type: 'object', description: '{ orientation?: "horizontal", position: 0.3833, heightPx: 4, color: "#FACC15", shadowPx: 4 }' },
+        reloadInApp: { type: 'boolean' },
+      },
+      required: ['projectPath', 'template', 'startSec', 'durationSec'],
+    },
+  },
+  {
+    name: 'vektor_analyze_beats',
+    description: 'Fast lightweight RMS speech-valley & scream-peak analyzer (Roadmap 1.3): runs in <2s using <50 MB RAM on 60s clips to locate exact ±25ms between-word cut valleys, loudness/scream peaks (for red-rage + impact-burst shake), and optional YouTube json3 word boundaries snapped to RMS valleys.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        mediaPath: { type: 'string' },
+        startSec: { type: 'number' },
+        endSec: { type: 'number' },
+        windowMs: { type: 'number', description: 'RMS window in ms (default 25).' },
+        minValleyMs: { type: 'number', description: 'Minimum clean valley duration in ms (default 40).' },
+        valleyThresholdDb: { type: 'number', description: 'Optional manual dBFS cutoff (auto-adaptive by default).' },
+        screamProminenceDb: { type: 'number', description: 'dB above speech reference to flag scream peaks (default 4.8).' },
+        youtubeUrl: { type: 'string', description: 'Optional YouTube URL to align word windows from json3 captions.' },
+        clipStartVodSec: { type: 'number', description: 'Start timestamp of mediaPath inside the original VOD (from vektor_download_section.actualStartVodSec).' },
+        json3Path: { type: 'string', description: 'Optional local .json3 subtitle path.' },
+        useWhisperTiny: { type: 'boolean', description: 'Optional timeout-guarded faster-whisper tiny fallback (default false).' },
+      },
+      required: ['mediaPath'],
+    },
+  },
+  {
+    name: 'vektor_add_clip',
+    description: 'Add a media clip, animated text overlay, or adjustment layer to a .vektor project.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        projectPath: { type: 'string' },
+        kind: { type: 'string', enum: ['media', 'text', 'adjustment'] },
+        mediaPath: { type: 'string' },
+        trackId: { type: 'string' },
+        startSec: { type: 'number' },
+        durationSec: { type: 'number' },
+        sourceInSec: { type: 'number' },
+        textPreset: { type: 'string', enum: ['title', 'lower-third', 'minimal', 'kinetic-pop', 'typewriter'] },
+        textContent: { type: 'string' },
+        reloadInApp: { type: 'boolean' },
+      },
+      required: ['projectPath', 'kind'],
+    },
+  },
+  {
+    name: 'vektor_update_clip',
+    description: 'Patch any clip properties (timing, speed, volume, transform/shake/shakeMode/viewportMask/blendMode/crop, color/LUT, transitions, chromaKey, mask, audioFx, text, graphic).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        projectPath: { type: 'string' },
+        clipId: { type: 'string' },
+        patch: { type: 'object' },
+        reloadInApp: { type: 'boolean' },
+      },
+      required: ['projectPath', 'clipId', 'patch'],
+    },
+  },
+  {
+    name: 'vektor_set_keyframes',
+    description: 'Set or clear eased keyframes (x, y, scale, rotation, opacity) on a clip. Supports linear, easeInOut, easeOut, and easeOutBack (overshoot punch-zoom bounce!).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        projectPath: { type: 'string' },
+        clipId: { type: 'string' },
+        property: { type: 'string', enum: ['x', 'y', 'scale', 'rotation', 'opacity'] },
+        keyframes: { type: 'array', items: { type: 'object' } },
+        reloadInApp: { type: 'boolean' },
+      },
+      required: ['projectPath', 'clipId', 'property', 'keyframes'],
+    },
+  },
+  {
+    name: 'vektor_delete_clip',
+    description: 'Delete a clip from a .vektor project (with optional magnetic V1 ripple).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        projectPath: { type: 'string' },
+        clipId: { type: 'string' },
+        rippleV1: { type: 'boolean' },
+        reloadInApp: { type: 'boolean' },
+      },
+      required: ['projectPath', 'clipId'],
+    },
+  },
+  {
+    name: 'vektor_set_captions',
+    description: 'Set word-level or plain captions and captionStyle preset in a .vektor project, running the built-in Caption Legibility & Collision Linter (Roadmap 2.5).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        projectPath: { type: 'string' },
+        captions: { type: 'array', items: { type: 'object' } },
+        captionPreset: { type: 'string', enum: ['clean-auto', 'hormozi-pop', 'hyper-meme', 'podcast-minimal'] },
+        captionStylePatch: { type: 'object' },
+        reloadInApp: { type: 'boolean' },
+      },
+      required: ['projectPath'],
+    },
+  },
+  {
+    name: 'vektor_list_sfx',
+    description: 'Ensure & list 19 curated built-in royalty-free Meme/Gaming SFX (vine-boom, sub-thud, bass-drop, horror-sting, camera-shutter, record-stop, record-scratch, cricket-silence, dramatic-slap, subtle-swoosh, whoosh, pop-click, ding, bleep-censor, tension-swell, riser, slide-whistle, glitch-zap, bruh-horn) plus custom SFX.',
+    inputSchema: { type: 'object', properties: {} },
+  },
+  {
+    name: 'vektor_add_sfx',
+    description: 'Drop a built-in or custom Meme SFX onto an audio track (creates A2 SFX track if needed) at startSec.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        projectPath: { type: 'string' },
+        sfxId: { type: 'string' },
+        startSec: { type: 'number' },
+        volume: { type: 'number', description: 'Default 0.9.' },
+        reloadInApp: { type: 'boolean' },
+      },
+      required: ['projectPath', 'sfxId', 'startSec'],
+    },
+  },
+  {
+    name: 'vektor_list_bgm',
+    description: 'Ensure & list 5 loopable built-in royalty-free BGM beds (cheeky-indo-meme, tense-chase, deadpan-elevator, sad-violin, chill-lofi) plus custom BGM.',
+    inputSchema: { type: 'object', properties: {} },
+  },
+  {
+    name: 'vektor_add_bgm',
+    description: 'Add a loopable built-in or custom BGM bed onto A1 across the timeline with optional Auto-Silence-Drop (automatically mutes BGM 30ms before every Vine Boom / Bass Drop / Record Scratch on A2!).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        projectPath: { type: 'string' },
+        bgmId: { type: 'string', description: 'e.g. cheeky-indo-meme, tense-chase, deadpan-elevator, sad-violin, chill-lofi, or custom id.' },
+        volume: { type: 'number', description: 'Default 0.38.' },
+        startSec: { type: 'number', description: 'Default 0.' },
+        durationSec: { type: 'number', description: 'Optional duration (defaults to full timeline duration, tiling cleanly if longer than 16s).' },
+        autoSilenceDrop: { type: 'boolean', description: 'Default true: auto-mutes BGM around impact SFX on A2.' },
+        reloadInApp: { type: 'boolean' },
+      },
+      required: ['projectPath', 'bgmId'],
+    },
+  },
+  {
+    name: 'vektor_extract_freeze_frame',
+    description: 'Extract a PNG freeze frame at timeSec from a video for comedic record-scratch / dramatic B&W pauses.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        mediaPath: { type: 'string' },
+        timeSec: { type: 'number' },
+        outputPath: { type: 'string' },
+      },
+      required: ['mediaPath', 'timeSec'],
+    },
+  },
+  {
+    name: 'vektor_fetch_vod_info',
+    description: 'Inspect a YouTube or Twitch VOD URL via yt-dlp without downloading video: returns title, channel, duration, chapters, YouTube Most-Replayed heatmap peaks, and Indonesian/English subtitle availability.',
+    inputSchema: {
+      type: 'object',
+      properties: { url: { type: 'string' } },
+      required: ['url'],
+    },
+  },
+  {
+    name: 'vektor_download_section',
+    description: 'Upgraded VOD section downloader (Roadmap 1.1): selects 1440p60 VP9 (308) or 1080p60 H.264 (299) while BLOCKING AV1 on VCN 2.0 GPUs, inspects format metadata to GUARANTEE original-language audio (explicitly rejecting dubbed-auto tracks), and normalizes stream start PTS to 0.000 with <=10ms A/V sync in one call.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        url: { type: 'string' },
+        startSec: { type: 'number' },
+        endSec: { type: 'number' },
+        outputName: { type: 'string' },
+        outputDir: { type: 'string', description: 'Optional absolute destination folder (defaults to <VEKTOR_WORKSPACE>/clips).' },
+        prefer1440p: { type: 'boolean', description: 'Default true: selects 308 (1440p60 VP9) or fallback 299 (1080p60 H.264); blocks AV1 399/400.' },
+        audioLang: { type: 'string', description: 'Default "original" (or e.g. "id", "en"). Always rejects dubbed-auto tracks.' },
+        accurateTrim: { type: 'boolean', description: 'Default true: sample-accurate audio alignment to first video keyframe PTS (<= 10ms A/V sync) normalized to 0.000.' },
+      },
+      required: ['url', 'startSec', 'endSec'],
+    },
+  },
+  {
+    name: 'vektor_find_highlights',
+    description: 'Find top funny/hype highlight moments (optimized for Indonesian streamers!) using YouTube heatmap + Indonesian hype/slang keywords OR FFmpeg audio loudness spike detection on local media.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        url: { type: 'string', description: 'YouTube/Twitch URL (uses heatmap + ID captions).' },
+        filePath: { type: 'string', description: 'Local video/audio file (uses FFmpeg RMS loudness spikes).' },
+        clipDurationSec: { type: 'number', description: 'Target Short duration (default 35s).' },
+        topN: { type: 'number', description: 'Number of candidate highlights to return (default 5).' },
+      },
+    },
+  },
+  {
+    name: 'vektor_detect_silence',
+    description: 'Detect silent dead-air intervals in a local media file via FFmpeg silencedetect for snappy auto jump-cuts.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        filePath: { type: 'string' },
+        noiseDb: { type: 'number', description: 'Default -32 dB.' },
+        minSilenceSec: { type: 'number', description: 'Default 0.6s.' },
+      },
+      required: ['filePath'],
+    },
+  },
+  {
+    name: 'vektor_auto_caption',
+    description: 'Generate Indonesian-streamer-optimized word-level timed captions (prioritizing instant YouTube ID json3 subs; lightweight tiny/base faster-whisper fallback for 8 GB RAM laptops) and run the built-in caption linter.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        projectPath: { type: 'string' },
+        mediaPath: { type: 'string' },
+        youtubeUrl: { type: 'string' },
+        clipStartSec: { type: 'number' },
+        clipEndSec: { type: 'number' },
+        language: { type: 'string', description: 'Default "id".' },
+        whisperModel: { type: 'string', enum: ['tiny', 'base', 'small'], description: 'Default "base" (fast on 8 GB RAM CPU; use json3 when youtubeUrl is available).' },
+        captionPreset: { type: 'string', enum: ['clean-auto', 'hormozi-pop', 'hyper-meme', 'podcast-minimal'] },
+        maxWordsPerCue: { type: 'number' },
+        reloadInApp: { type: 'boolean' },
+      },
+      required: ['projectPath'],
+    },
+  },
+  {
+    name: 'vektor_apply_clip_style',
+    description: 'Apply a complete Shorts editing style macro: normal-short, creator-pop, hyper-meme (easeOutBack punch-zooms, impact-burst shake, flash, meme SFX!), or gaming-splitscreen (pure-YUV viewportMask split-screen + gold seam divider).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        projectPath: { type: 'string' },
+        style: { type: 'string', enum: ['normal-short', 'creator-pop', 'hyper-meme', 'gaming-splitscreen'] },
+        facecamCorner: { type: 'string', enum: ['top-left', 'top-right', 'bottom-left', 'bottom-right'] },
+        beatTimesSec: { type: 'array', items: { type: 'number' } },
+        reloadInApp: { type: 'boolean' },
+      },
+      required: ['projectPath', 'style'],
+    },
+  },
+  {
+    name: 'vektor_publish_prep',
+    description: 'Prepare viral YouTube Shorts & TikTok metadata (ID Gaming / ID Meme / Global hashtags), copy to Windows clipboard, and return Studio upload URLs + rendered MP4 path.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        title: { type: 'string' },
+        description: { type: 'string' },
+        videoPath: { type: 'string' },
+        regionPack: { type: 'string', enum: ['id-gaming', 'id-meme', 'global'] },
+        copyToClipboard: { type: 'boolean' },
+      },
+      required: ['title'],
+    },
+  },
+  {
+    name: 'vektor_render_project',
+    description: 'Hardware-render any .vektor project to MP4 via Vektor Rust AMD AMF GPU fast-path engine. Supports profile ("master" | "audit"), optional alsoExportAuditPath (auto-creates <15 MB 720x1280@30fps -c:a copy QC copy in one call), and drawSafeZones QA burn-in!',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        projectPath: { type: 'string' },
+        outputPath: { type: 'string' },
+        codec: { type: 'string', enum: ['h264_amf', 'hevc_amf', 'libx264'] },
+        qualityQp: { type: 'number' },
+        mode: { type: 'string', enum: ['smart', 'full', 'lossless'] },
+        profile: { type: 'string', enum: ['master', 'audit'], description: 'Default "master". "audit" renders directly at 720p@30fps (<15 MB).' },
+        alsoExportAuditPath: { type: 'string', description: 'Optional path to also transcode a neutral 720x1280@30fps (-c:a copy, <15 MB) QC copy immediately after master render.' },
+        drawSafeZones: { type: 'boolean', description: 'Default false. Burns TikTok/Shorts UI safe-zone guides onto the render for QA.' },
+      },
+      required: ['projectPath'],
+    },
+  },
+];
+
+async function handleToolCall(name, args = {}) {
+  switch (name) {
+    case 'vektor_status': {
+      const bins = getBinaries();
+      const live = await getLiveAppRuntime();
+      let workspaceProjects = [];
+      try {
+        workspaceProjects = (await fsp.readdir(WORKSPACE))
+          .filter((f) => f.toLowerCase().endsWith('.vektor'))
+          .map((f) => path.join(WORKSPACE, f));
+      } catch { /* ignore */ }
+      return {
+        workspace: WORKSPACE,
+        binaries: bins,
+        liveAppRunning: Boolean(live),
+        liveApp: live ? { pid: live.pid, port: live.port, version: live.version, mediaCount: live.status?.mediaCount ?? 0 } : null,
+        workspaceProjects,
+      };
+    }
+
+    case 'vektor_open_in_app':
+      return openProjectInApp(args.projectPath, true);
+
+    case 'vektor_probe_media':
+      return probeMediaFile(args.filePath);
+
+    case 'vektor_inspect_project': {
+      const { abs, proj } = await readProject(args.projectPath);
+      const totalDurationSec = (proj.clips || []).reduce((m, c) => Math.max(m, (c.startSec || 0) + (c.durationSec || 0)), 0);
+      const captionWarnings = lintProjectCaptions(proj);
+      return {
+        projectPath: abs,
+        name: proj.name,
+        width: proj.width,
+        height: proj.height,
+        fps: proj.fps,
+        backgroundFill: proj.backgroundFill || 'black',
+        captionStyle: proj.captionStyle || defaultCaptionStyle('clean-auto'),
+        totalDurationSec: Math.round(totalDurationSec * 1000) / 1000,
+        mediaCount: (proj.media || []).length,
+        media: (proj.media || []).map((m) => ({ id: m.id, name: m.name, mediaType: m.mediaType, path: m.path, resolution: m.width ? `${m.width}x${m.height}` : null, fps: m.fps, durationSec: Math.round((m.durationSec || 0) * 1000) / 1000 })),
+        tracks: (proj.tracks || []).map((t) => ({ id: t.id, name: t.name, kind: t.kind, order: t.order, muted: t.muted, hidden: t.hidden, autoSilenceDrop: Boolean(t.autoSilenceDrop) })),
+        clips: (proj.clips || []).map((c) => ({
+          id: c.id, trackId: c.trackId, kind: c.kind, name: c.name,
+          startSec: Math.round((c.startSec || 0) * 1000) / 1000,
+          durationSec: Math.round((c.durationSec || 0) * 1000) / 1000,
+          sourceInSec: Math.round((c.sourceInSec || 0) * 1000) / 1000,
+          speed: c.speed, volume: c.volume, muted: c.muted, transform: c.transform, lutId: c.color?.lutId,
+          keyframes: Object.fromEntries(Object.entries(c.keyframes || {}).filter(([, v]) => Array.isArray(v) && v.length > 0)),
+          transitionIn: c.transitionIn, transitionOut: c.transitionOut,
+          chromaKey: c.chromaKey?.enabled ? c.chromaKey : undefined,
+          mask: c.mask && c.mask.shape !== 'none' ? c.mask : undefined,
+          audioFx: c.audioFx, text: c.text, graphic: c.graphic || undefined,
+        })),
+        captionsCount: (proj.captions || []).length,
+        sampleCaptions: (proj.captions || []).slice(0, 5),
+        captionWarnings,
+      };
+    }
+
+    case 'vektor_create_project': {
+      const abs = resolveProjectPath(args.projectPath);
+      const media = [];
+      const clips = [];
+      let width = args.width || 1920;
+      let height = args.height || 1080;
+      let fps = args.fps || 60;
+      let matchedVideo = false;
+      let v1Cursor = 0;
+      let a1Cursor = 0;
+
+      for (const mp of args.mediaPaths || []) {
+        const info = await probeMediaFile(mp);
+        media.push(info);
+        if (!matchedVideo && info.mediaType === 'video' && info.width > 0) {
+          if (!args.width) width = info.width;
+          if (!args.height) height = info.height;
+          if (!args.fps) fps = Math.round(info.fps || 30);
+          matchedVideo = true;
+        }
+        const isAudio = info.mediaType === 'audio';
+        const startSec = isAudio ? a1Cursor : v1Cursor;
+        clips.push({
+          id: uid('clip'), trackId: isAudio ? 'a1' : 'v1', mediaId: info.id, kind: info.mediaType, name: info.name,
+          startSec, durationSec: Math.max(0.25, info.durationSec), sourceInSec: 0, sourceDurationSec: Math.max(0.25, info.durationSec),
+          speed: 1, volume: 1, muted: false, fadeInSec: 0, fadeOutSec: 0, linkedToClipId: null,
+          transform: defaultTransform(), color: defaultColorGrade(), keyframes: {}, chromaKey: defaultChromaKey(), mask: defaultMask(), audioFx: defaultAudioFx(),
+          transitionIn: null, transitionOut: null, text: null, graphic: null,
+        });
+        if (isAudio) a1Cursor += info.durationSec;
+        else v1Cursor += info.durationSec;
+      }
+
+      const proj = {
+        version: 1,
+        name: args.name || path.basename(abs, path.extname(abs)),
+        width,
+        height,
+        fps,
+        backgroundFill: args.backgroundFill || 'black',
+        captionStyle: defaultCaptionStyle(args.captionPreset || 'clean-auto'),
+        media,
+        tracks: defaultTracks(),
+        clips,
+        markers: [],
+        captions: [],
+      };
+      await writeProjectAtomic(abs, proj);
+      const openRes = args.openInApp ? await openProjectInApp(abs, true) : null;
+      return { created: abs, width, height, fps, clipCount: clips.length, openRes };
+    }
+
+    case 'vektor_set_sequence': {
+      const { abs, proj } = await readProject(args.projectPath);
+      const presets = { '16:9': [1920, 1080], '9:16': [1080, 1920], '1:1': [1080, 1080], '4:5': [1080, 1350] };
+      if (args.aspectPreset && presets[args.aspectPreset]) {
+        [proj.width, proj.height] = presets[args.aspectPreset];
+      }
+      if (args.width) proj.width = args.width;
+      if (args.height) proj.height = args.height;
+      if (args.fps) proj.fps = args.fps;
+      if (args.backgroundFill) proj.backgroundFill = args.backgroundFill;
+      await writeProjectAtomic(abs, proj);
+      const reloadRes = args.reloadInApp ? await openProjectInApp(abs, false) : null;
+      return { width: proj.width, height: proj.height, fps: proj.fps, backgroundFill: proj.backgroundFill || 'black', reloadRes };
+    }
+
+    case 'vektor_apply_timeline': {
+      const abs = resolveProjectPath(args.projectPath);
+      const mode = args.mode || 'patch';
+      let proj;
+      if (fs.existsSync(abs)) {
+        proj = JSON.parse(await fsp.readFile(abs, 'utf8'));
+      } else {
+        proj = {
+          version: 1,
+          name: args.name || path.basename(abs, path.extname(abs)),
+          width: 1080,
+          height: 1920,
+          fps: 60,
+          backgroundFill: 'black',
+          captionStyle: defaultCaptionStyle('hormozi-pop'),
+          media: [],
+          tracks: defaultTracks(),
+          clips: [],
+          markers: [],
+          captions: [],
+        };
+      }
+      if (args.name) proj.name = args.name;
+      if (args.sequence) {
+        const presets = { '16:9': [1920, 1080], '9:16': [1080, 1920], '1:1': [1080, 1080], '4:5': [1080, 1350] };
+        if (args.sequence.aspectPreset && presets[args.sequence.aspectPreset]) {
+          [proj.width, proj.height] = presets[args.sequence.aspectPreset];
+        }
+        if (args.sequence.width) proj.width = Number(args.sequence.width);
+        if (args.sequence.height) proj.height = Number(args.sequence.height);
+        if (args.sequence.fps) proj.fps = Number(args.sequence.fps);
+        if (args.sequence.backgroundFill) proj.backgroundFill = args.sequence.backgroundFill;
+      }
+
+      proj.media = proj.media || [];
+      proj.tracks = proj.tracks || defaultTracks();
+      proj.clips = proj.clips || [];
+      proj.captions = proj.captions || [];
+
+      // Collect & auto-probe all media paths referenced directly in args.mediaPaths or clip.mediaPath
+      const pathsToEnsure = new Set(args.mediaPaths || []);
+      for (const rc of args.clips || []) {
+        if (rc.mediaPath) pathsToEnsure.add(rc.mediaPath);
+      }
+      for (const mp of pathsToEnsure) {
+        const absM = path.isAbsolute(mp) ? mp : path.resolve(WORKSPACE, mp);
+        if (!proj.media.some((m) => m.path.toLowerCase() === absM.toLowerCase())) {
+          const info = await probeMediaFile(absM);
+          proj.media.push(info);
+        }
+      }
+
+      const warnings = [];
+      if (Array.isArray(args.tracks)) {
+        const normTrack = (t) => ({
+          id: t.id,
+          name: t.name || t.id.toUpperCase(),
+          kind: ['video', 'audio', 'text'].includes(t.kind) ? t.kind : 'video',
+          order: Number(t.order ?? 0),
+          muted: Boolean(t.muted),
+          solo: Boolean(t.solo),
+          hidden: Boolean(t.hidden),
+          locked: Boolean(t.locked),
+          volume: t.volume !== undefined ? Number(t.volume) : 1,
+          pan: Number(t.pan ?? 0),
+          autoSilenceDrop: Boolean(t.autoSilenceDrop),
+        });
+        if (mode === 'replace') {
+          proj.tracks = args.tracks.map(normTrack);
+        } else {
+          for (const rawT of args.tracks) {
+            const nt = normTrack(rawT);
+            const idx = proj.tracks.findIndex((t) => t.id === nt.id);
+            if (idx >= 0) proj.tracks[idx] = { ...proj.tracks[idx], ...nt };
+            else proj.tracks.push(nt);
+          }
+        }
+      }
+
+      if (Array.isArray(args.clips)) {
+        const normalized = args.clips.map((rc) => normalizeClipObject(rc, proj.media, warnings));
+        // Auto-create any referenced track that does not yet exist
+        for (const c of normalized) {
+          if (!proj.tracks.some((t) => t.id === c.trackId)) {
+            const kind = c.kind === 'audio' ? 'audio' : c.kind === 'text' ? 'text' : 'video';
+            const order = kind === 'audio'
+              ? Math.min(...proj.tracks.map((t) => t.order), 0) - 1
+              : Math.max(...proj.tracks.map((t) => t.order), 0) + 1;
+            proj.tracks.push({
+              id: c.trackId, name: c.trackId.toUpperCase(), kind, order,
+              muted: false, solo: false, hidden: false, locked: false, volume: 1, pan: 0, autoSilenceDrop: false,
+            });
+          }
+        }
+        if (mode === 'replace') {
+          proj.clips = normalized;
+        } else {
+          for (const nc of normalized) {
+            const idx = proj.clips.findIndex((c) => c.id === nc.id);
+            if (idx >= 0) proj.clips[idx] = nc;
+            else proj.clips.push(nc);
+          }
+        }
+      }
+
+      // Check same-track overlaps on video tracks
+      const byTrack = new Map();
+      for (const c of proj.clips) {
+        if (!['video', 'image'].includes(c.kind)) continue;
+        if (!byTrack.has(c.trackId)) byTrack.set(c.trackId, []);
+        byTrack.get(c.trackId).push(c);
+      }
+      for (const [tid, list] of byTrack.entries()) {
+        list.sort((a, b) => a.startSec - b.startSec);
+        for (let i = 0; i + 1 < list.length; i++) {
+          const a = list[i];
+          const b = list[i + 1];
+          if (a.startSec + a.durationSec > b.startSec + 0.03) {
+            warnings.push(`Overlapping video clips on ${tid}: "${a.id}" (${(a.startSec + a.durationSec).toFixed(2)}s) overlaps "${b.id}" (${b.startSec.toFixed(2)}s).`);
+          }
+        }
+      }
+
+      if (Array.isArray(args.captions)) proj.captions = args.captions;
+      if (args.captionPreset) {
+        proj.captionStyle = { ...defaultCaptionStyle(args.captionPreset), ...(args.captionStyle || {}) };
+      } else if (args.captionStyle) {
+        proj.captionStyle = { ...(proj.captionStyle || defaultCaptionStyle('clean-auto')), ...args.captionStyle };
+      }
+
+      proj.tracks.sort((a, b) => b.order - a.order);
+      await writeProjectAtomic(abs, proj);
+      const reloadRes = args.reloadInApp !== false ? await openProjectInApp(abs, false) : null;
+      const totalDurationSec = (proj.clips || []).reduce((m, c) => Math.max(m, (c.startSec || 0) + (c.durationSec || 0)), 0);
+      const captionWarnings = lintProjectCaptions(proj);
+
+      return {
+        projectPath: abs,
+        mode,
+        width: proj.width,
+        height: proj.height,
+        fps: proj.fps,
+        mediaCount: proj.media.length,
+        trackCount: proj.tracks.length,
+        clipCount: proj.clips.length,
+        captionCount: proj.captions.length,
+        totalDurationSec: Math.round(totalDurationSec * 1000) / 1000,
+        warnings,
+        captionWarnings,
+        reloadRes,
+      };
+    }
+
+    case 'vektor_setup_splitscreen': {
+      const abs = resolveProjectPath(args.projectPath);
+      const absMedia = path.isAbsolute(args.mediaPath) ? args.mediaPath : path.resolve(WORKSPACE, args.mediaPath);
+      let proj;
+      if (fs.existsSync(abs)) {
+        proj = JSON.parse(await fsp.readFile(abs, 'utf8'));
+      } else {
+        proj = {
+          version: 1,
+          name: path.basename(abs, path.extname(abs)),
+          width: 1080,
+          height: 1920,
+          fps: Number(args.fps || 60),
+          backgroundFill: 'black',
+          captionStyle: { ...defaultCaptionStyle('hormozi-pop'), yPosition: 0.495 },
+          media: [],
+          tracks: defaultTracks(),
+          clips: [],
+          markers: [],
+          captions: [],
+        };
+      }
+      proj.width = 1080;
+      proj.height = 1920;
+      proj.fps = Number(args.fps || proj.fps || 60);
+      proj.backgroundFill = 'black';
+      proj.media = proj.media || [];
+      proj.tracks = proj.tracks || defaultTracks();
+      if (!proj.tracks.some((t) => t.id === 'v3')) {
+        proj.tracks.push({ id: 'v3', name: 'V3', kind: 'video', order: 2, muted: false, solo: false, hidden: false, locked: false, volume: 1, pan: 0, autoSilenceDrop: false });
+      }
+      proj.tracks.sort((a, b) => b.order - a.order);
+
+      let asset = proj.media.find((m) => m.path.toLowerCase() === absMedia.toLowerCase());
+      if (!asset) {
+        asset = await probeMediaFile(absMedia);
+        proj.media.push(asset);
+      }
+
+      const splitRatio = Math.max(0.22, Math.min(0.55, Number(args.splitRatio ?? 736 / 1920)));
+      const corner = args.facecamCorner || 'bottom-right';
+      const defaultFaceRects = {
+        'top-left': { x: 0.0, y: 0.0, w: 0.28, h: 0.34 },
+        'top-right': { x: 0.72, y: 0.0, w: 0.28, h: 0.34 },
+        'bottom-left': { x: 0.0, y: 0.66, w: 0.28, h: 0.34 },
+        'bottom-right': { x: 0.72, y: 0.66, w: 0.28, h: 0.34 },
+      };
+      const faceRect = args.facecamRect || defaultFaceRects[corner] || defaultFaceRects['bottom-right'];
+      // Default gameplay rect crops sharp 1:1 center 1080x1184 from 2560x1440 (skipping top HUD!)
+      const defaultGameW = asset.width > 1080 ? Math.min(0.75, 1080 / asset.width) : 0.65;
+      const defaultGameH = asset.height > 1184 ? Math.min(0.92, 1184 / asset.height) : 0.88;
+      const gameRect = args.gameplayRect || {
+        x: Math.round(((1 - defaultGameW) * 0.5) * 10000) / 10000,
+        y: Math.round((Math.min(0.10, (1 - defaultGameH) * 0.55)) * 10000) / 10000,
+        w: Math.round(defaultGameW * 10000) / 10000,
+        h: Math.round(defaultGameH * 10000) / 10000,
+      };
+
+      const startSec = Math.max(0, Number(args.startSec ?? 0));
+      const sourceInSec = Math.max(0, Number(args.sourceInSec ?? 0));
+      const durationSec = Math.max(0.25, Number(args.durationSec ?? Math.max(0.25, asset.durationSec - sourceInSec)));
+
+      const facePanel = { x: 0, y: 0, w: 1, h: splitRatio };
+      const gamePanel = { x: 0, y: splitRatio, w: 1, h: 1 - splitRatio };
+
+      const faceTransform = computeSplitPanelTransform(asset.width || 2560, asset.height || 1440, 1080, 1920, faceRect, facePanel, Number(args.facecamZoom ?? 1.0));
+      const gameTransform = computeSplitPanelTransform(asset.width || 2560, asset.height || 1440, 1080, 1920, gameRect, gamePanel, 1.0);
+
+      const faceClip = {
+        id: uid('face'),
+        trackId: 'v1',
+        mediaId: asset.id,
+        kind: 'video',
+        name: `${asset.name} (Facecam)`,
+        startSec,
+        durationSec,
+        sourceInSec,
+        sourceDurationSec: asset.durationSec,
+        speed: 1,
+        volume: 1,
+        muted: true,
+        fadeInSec: 0,
+        fadeOutSec: 0,
+        linkedToClipId: null,
+        transform: faceTransform,
+        color: defaultColorGrade(),
+        keyframes: {},
+        chromaKey: defaultChromaKey(),
+        mask: defaultMask(),
+        audioFx: defaultAudioFx(),
+        transitionIn: null,
+        transitionOut: null,
+        text: null,
+        graphic: null,
+      };
+
+      const gameClip = {
+        id: uid('game'),
+        trackId: 'v2',
+        mediaId: asset.id,
+        kind: 'video',
+        name: `${asset.name} (Gameplay)`,
+        startSec,
+        durationSec,
+        sourceInSec,
+        sourceDurationSec: asset.durationSec,
+        speed: 1,
+        volume: 1,
+        muted: false,
+        fadeInSec: 0,
+        fadeOutSec: 0,
+        linkedToClipId: null,
+        transform: gameTransform,
+        color: defaultColorGrade(),
+        keyframes: {},
+        chromaKey: defaultChromaKey(),
+        mask: defaultMask(),
+        audioFx: { ...defaultAudioFx(), normalize: true, highpassHz: 85 },
+        transitionIn: null,
+        transitionOut: null,
+        text: null,
+        graphic: null,
+      };
+
+      proj.clips = (proj.clips || []).filter((c) => !['v1', 'v2'].includes(c.trackId));
+      proj.clips.push(faceClip, gameClip);
+
+      let dividerClipId = null;
+      if (args.seamDivider !== false) {
+        const divCfg = typeof args.seamDivider === 'object' && args.seamDivider ? args.seamDivider : {};
+        const divClip = {
+          id: uid('seam'),
+          trackId: 'v3',
+          mediaId: null,
+          kind: 'graphic',
+          name: 'Gold Seam Divider',
+          startSec,
+          durationSec,
+          sourceInSec: 0,
+          sourceDurationSec: 3600,
+          speed: 1,
+          volume: 1,
+          muted: true,
+          fadeInSec: 0,
+          fadeOutSec: 0,
+          linkedToClipId: null,
+          transform: defaultTransform(),
+          color: defaultColorGrade(),
+          keyframes: {},
+          chromaKey: defaultChromaKey(),
+          mask: defaultMask(),
+          audioFx: defaultAudioFx(),
+          transitionIn: null,
+          transitionOut: null,
+          text: null,
+          graphic: {
+            template: 'seam-divider',
+            divider: {
+              orientation: 'horizontal',
+              position: Math.round(splitRatio * 10000) / 10000,
+              heightPx: Number(divCfg.heightPx ?? 4),
+              color: divCfg.color || '#FACC15',
+              shadowPx: Number(divCfg.shadowPx ?? 4),
+            },
+          },
+        };
+        proj.clips.push(divClip);
+        dividerClipId = divClip.id;
+      }
+
+      await writeProjectAtomic(abs, proj);
+      const reloadRes = args.reloadInApp !== false ? await openProjectInApp(abs, false) : null;
+      return {
+        projectPath: abs,
+        sourceMedia: `${asset.name} (${asset.width}x${asset.height}@${asset.fps}fps)`,
+        zeroIntermediateEncodes: true,
+        sharedSingleD3d11vaDecode: true,
+        splitRatio: Math.round(splitRatio * 10000) / 10000,
+        facecamClipId: faceClip.id,
+        gameplayClipId: gameClip.id,
+        seamDividerClipId: dividerClipId,
+        facecamPanelPx: `1080x${Math.round(1920 * splitRatio)}`,
+        gameplayPanelPx: `1080x${Math.round(1920 * (1 - splitRatio))}`,
+        reloadRes,
+      };
+    }
+
+    case 'vektor_add_graphic': {
+      const { abs, proj } = await readProject(args.projectPath);
+      proj.tracks = proj.tracks || defaultTracks();
+      proj.clips = proj.clips || [];
+      const trackId = args.trackId || 'v3';
+      if (!proj.tracks.some((t) => t.id === trackId)) {
+        const maxOrder = Math.max(...proj.tracks.map((t) => t.order), 1);
+        proj.tracks.push({
+          id: trackId, name: trackId.toUpperCase(), kind: 'video', order: maxOrder + 1,
+          muted: false, solo: false, hidden: false, locked: false, volume: 1, pan: 0, autoSilenceDrop: false,
+        });
+        proj.tracks.sort((a, b) => b.order - a.order);
+      }
+
+      const template = args.template;
+      let graphic;
+      let defaultName;
+      if (template === 'pill-badge') {
+        const p = args.pill || {};
+        graphic = {
+          template: 'pill-badge',
+          pill: {
+            segments: Array.isArray(p.segments) && p.segments.length > 0 ? p.segments : [{ text: 'VEKTOR PILL', color: '#FACC15' }],
+            bgColor: p.bgColor || '#131722',
+            bgAlpha: p.bgAlpha !== undefined ? Number(p.bgAlpha) : 0.95,
+            borderColor: p.borderColor || '#FACC15',
+            borderWidthPx: Number(p.borderWidthPx ?? 5),
+            glowColor: p.glowColor !== undefined ? p.glowColor : '#FF5436',
+            yPosition: Number(p.yPosition ?? 0.3833),
+            xPosition: Number(p.xPosition ?? 0.5),
+            fontSize: Number(p.fontSize ?? 0),
+            fontFamily: p.fontFamily || 'Arial Black',
+            popInAnim: p.popInAnim !== false,
+          },
+        };
+        defaultName = (graphic.pill.segments.map((s) => s.text).join(' ')).slice(0, 28) || 'Pill Badge';
+      } else if (template === 'freeze-callout') {
+        const co = args.callout || {};
+        graphic = {
+          template: 'freeze-callout',
+          callout: {
+            sourceClipId: co.sourceClipId || null,
+            freezeAtSec: co.freezeAtSec !== undefined ? Number(co.freezeAtSec) : null,
+            spotlight: co.spotlight ? { cx: Number(co.spotlight.cx), cy: Number(co.spotlight.cy), rx: Number(co.spotlight.rx), ry: Number(co.spotlight.ry), dimAlpha: Number(co.spotlight.dimAlpha ?? 0.58) } : null,
+            ring: co.ring ? { color: co.ring.color || '#FACC15', glowColor: co.ring.glowColor || '#FF5436', widthPx: Number(co.ring.widthPx ?? 8) } : null,
+            card: co.card ? {
+              x: Number(co.card.x), y: Number(co.card.y), w: Number(co.card.w), h: Number(co.card.h),
+              bgColor: co.card.bgColor || '#10141E', borderColor: co.card.borderColor || '#FACC15',
+              accentColor: co.card.accentColor || '#FF5436', fontFamily: co.card.fontFamily || 'Arial Black',
+              lines: Array.isArray(co.card.lines) ? co.card.lines : [],
+            } : null,
+            arrow: co.arrow ? { from: co.arrow.from, to: co.arrow.to, color: co.arrow.color || '#FACC15', widthPx: Number(co.arrow.widthPx ?? 10) } : null,
+            panelRect: co.panelRect || null,
+          },
+        };
+        defaultName = (graphic.callout.card?.lines?.[0]?.text || 'Freeze Callout').slice(0, 28);
+      } else {
+        const d = args.divider || {};
+        graphic = {
+          template: 'seam-divider',
+          divider: {
+            orientation: d.orientation || 'horizontal',
+            position: Number(d.position ?? 0.3833),
+            heightPx: Number(d.heightPx ?? 4),
+            color: d.color || '#FACC15',
+            shadowPx: Number(d.shadowPx ?? 4),
+          },
+        };
+        defaultName = 'Seam Divider';
+      }
+
+      const clip = {
+        id: uid('gfx'),
+        trackId,
+        mediaId: null,
+        kind: 'graphic',
+        name: args.name || defaultName,
+        startSec: Math.max(0, Number(args.startSec ?? 0)),
+        durationSec: Math.max(0.1, Number(args.durationSec ?? 3.0)),
+        sourceInSec: 0,
+        sourceDurationSec: 3600,
+        speed: 1,
+        volume: 1,
+        muted: true,
+        fadeInSec: 0,
+        fadeOutSec: 0,
+        linkedToClipId: null,
+        transform: defaultTransform(),
+        color: defaultColorGrade(),
+        keyframes: {},
+        chromaKey: defaultChromaKey(),
+        mask: defaultMask(),
+        audioFx: defaultAudioFx(),
+        transitionIn: null,
+        transitionOut: null,
+        text: null,
+        graphic,
+      };
+
+      proj.clips.push(clip);
+      await writeProjectAtomic(abs, proj);
+      const reloadRes = args.reloadInApp !== false ? await openProjectInApp(abs, false) : null;
+      const captionWarnings = lintProjectCaptions(proj);
+      return {
+        addedClipId: clip.id,
+        template,
+        trackId,
+        startSec: clip.startSec,
+        durationSec: clip.durationSec,
+        rendered2xCachedOnExport: true,
+        captionWarnings,
+        reloadRes,
+      };
+    }
+
+    case 'vektor_analyze_beats': {
+      const bins = getBinaries();
+      if (!bins.ffmpeg) throw new Error('ffmpeg.exe not found');
+      return analyzeBeatsFast(bins, args);
+    }
+
+    case 'vektor_add_clip': {
+      const { abs, proj } = await readProject(args.projectPath);
+      proj.media = proj.media || [];
+      proj.clips = proj.clips || [];
+      let newClip;
+      if (args.kind === 'text') {
+        const style = buildTextPreset(args.textPreset || 'title', args.textContent);
+        newClip = {
+          id: uid('txt'), trackId: args.trackId || 't1', mediaId: null, kind: 'text', name: style.content.slice(0, 24),
+          startSec: args.startSec ?? 0, durationSec: args.durationSec ?? 4.0, sourceInSec: 0, sourceDurationSec: 600,
+          speed: 1, volume: 1, muted: true, fadeInSec: 0, fadeOutSec: 0, linkedToClipId: null,
+          transform: defaultTransform(), color: defaultColorGrade(), keyframes: {}, transitionIn: null, transitionOut: null, text: style, graphic: null,
+        };
+      } else if (args.kind === 'adjustment') {
+        newClip = {
+          id: uid('adj'), trackId: args.trackId || 'v2', mediaId: null, kind: 'adjustment', name: 'Adjustment Layer',
+          startSec: args.startSec ?? 0, durationSec: args.durationSec ?? 5.0, sourceInSec: 0, sourceDurationSec: 3600,
+          speed: 1, volume: 1, muted: true, fadeInSec: 0, fadeOutSec: 0, linkedToClipId: null,
+          transform: defaultTransform(), color: defaultColorGrade(), keyframes: {}, chromaKey: defaultChromaKey(), mask: defaultMask(), audioFx: defaultAudioFx(),
+          transitionIn: null, transitionOut: null, text: null, graphic: null,
+        };
+      } else {
+        if (!args.mediaPath) throw new Error('mediaPath is required when kind=media');
+        const absMedia = path.isAbsolute(args.mediaPath) ? args.mediaPath : path.resolve(WORKSPACE, args.mediaPath);
+        let asset = proj.media.find((m) => m.path.toLowerCase() === absMedia.toLowerCase());
+        if (!asset) {
+          asset = await probeMediaFile(absMedia);
+          proj.media.push(asset);
+        }
+        const trackId = args.trackId || (asset.mediaType === 'audio' ? 'a1' : 'v1');
+        const trackTail = proj.clips.filter((c) => c.trackId === trackId).reduce((m, c) => Math.max(m, (c.startSec || 0) + (c.durationSec || 0)), 0);
+        newClip = {
+          id: uid('clip'), trackId, mediaId: asset.id, kind: asset.mediaType, name: asset.name,
+          startSec: args.startSec !== undefined ? args.startSec : trackTail,
+          durationSec: args.durationSec ?? Math.max(0.25, asset.durationSec),
+          sourceInSec: args.sourceInSec ?? 0, sourceDurationSec: Math.max(0.25, asset.durationSec),
+          speed: 1, volume: 1, muted: false, fadeInSec: 0, fadeOutSec: 0, linkedToClipId: null,
+          transform: defaultTransform(), color: defaultColorGrade(), keyframes: {}, chromaKey: defaultChromaKey(), mask: defaultMask(), audioFx: defaultAudioFx(),
+          transitionIn: null, transitionOut: null, text: null, graphic: null,
+        };
+      }
+      proj.clips.push(newClip);
+      await writeProjectAtomic(abs, proj);
+      const reloadRes = args.reloadInApp ? await openProjectInApp(abs, false) : null;
+      return { addedClipId: newClip.id, trackId: newClip.trackId, startSec: newClip.startSec, durationSec: newClip.durationSec, reloadRes };
+    }
+
+    case 'vektor_update_clip': {
+      const { abs, proj } = await readProject(args.projectPath);
+      const idx = (proj.clips || []).findIndex((c) => c.id === args.clipId);
+      if (idx < 0) throw new Error(`Clip not found: ${args.clipId}`);
+      const c = proj.clips[idx];
+      const p = args.patch || {};
+      const mergeObj = (base, patchObj) => (patchObj ? { ...(base || {}), ...patchObj } : base);
+      proj.clips[idx] = {
+        ...c, ...p,
+        transform: p.transform ? mergeObj(c.transform || defaultTransform(), p.transform) : c.transform,
+        color: p.color ? mergeObj(c.color || defaultColorGrade(), p.color) : c.color,
+        chromaKey: p.chromaKey ? mergeObj(c.chromaKey || defaultChromaKey(), p.chromaKey) : c.chromaKey,
+        mask: p.mask ? mergeObj(c.mask || defaultMask(), p.mask) : c.mask,
+        audioFx: p.audioFx ? mergeObj(c.audioFx || defaultAudioFx(), p.audioFx) : c.audioFx,
+        text: p.text ? mergeObj(c.text || buildTextPreset('title'), p.text) : c.text,
+        graphic: p.graphic ? mergeObj(c.graphic || {}, p.graphic) : c.graphic,
+      };
+      await writeProjectAtomic(abs, proj);
+      const reloadRes = args.reloadInApp ? await openProjectInApp(abs, false) : null;
+      return { updatedClipId: args.clipId, reloadRes };
+    }
+
+    case 'vektor_set_keyframes': {
+      const { abs, proj } = await readProject(args.projectPath);
+      const clip = (proj.clips || []).find((c) => c.id === args.clipId);
+      if (!clip) throw new Error(`Clip not found: ${args.clipId}`);
+      clip.keyframes = clip.keyframes || {};
+      const kfs = (args.keyframes || [])
+        .map((k) => ({
+          id: uid('kf'),
+          timeOffsetSec: Number(k.timeOffsetSec),
+          value: Number(k.value),
+          easing: VALID_EASINGS.has(k.easing) ? k.easing : 'easeInOut',
+        }))
+        .sort((a, b) => a.timeOffsetSec - b.timeOffsetSec);
+      if (kfs.length === 0) delete clip.keyframes[args.property];
+      else clip.keyframes[args.property] = kfs;
+      await writeProjectAtomic(abs, proj);
+      const reloadRes = args.reloadInApp ? await openProjectInApp(abs, false) : null;
+      return { clipId: args.clipId, property: args.property, keyframeCount: kfs.length, reloadRes };
+    }
+
+    case 'vektor_delete_clip': {
+      const { abs, proj } = await readProject(args.projectPath);
+      const before = (proj.clips || []).length;
+      let next = (proj.clips || []).filter((c) => c.id !== args.clipId);
+      if (next.length === before) throw new Error(`Clip not found: ${args.clipId}`);
+      if (args.rippleV1) next = applyMagneticV1(next);
+      proj.clips = next;
+      await writeProjectAtomic(abs, proj);
+      const reloadRes = args.reloadInApp ? await openProjectInApp(abs, false) : null;
+      return { deletedClipId: args.clipId, remainingClips: next.length, reloadRes };
+    }
+
+    case 'vektor_set_captions': {
+      const { abs, proj } = await readProject(args.projectPath);
+      if (Array.isArray(args.captions)) proj.captions = args.captions;
+      if (args.captionPreset) {
+        proj.captionStyle = { ...defaultCaptionStyle(args.captionPreset), ...(args.captionStylePatch || {}) };
+      } else if (args.captionStylePatch) {
+        proj.captionStyle = { ...(proj.captionStyle || defaultCaptionStyle('clean-auto')), ...args.captionStylePatch };
+      }
+      await writeProjectAtomic(abs, proj);
+      const reloadRes = args.reloadInApp ? await openProjectInApp(abs, false) : null;
+      const captionWarnings = lintProjectCaptions(proj);
+      return { captionCount: (proj.captions || []).length, captionStyle: proj.captionStyle, captionWarnings, reloadRes };
+    }
+
+    case 'vektor_list_sfx':
+      return ensureAndListSfx();
+
+    case 'vektor_add_sfx': {
+      const { assets } = await ensureAndListSfx();
+      const sfx = assets.find((a) => a.id === args.sfxId || a.name.toLowerCase() === String(args.sfxId).toLowerCase());
+      if (!sfx) throw new Error(`SFX not found: ${args.sfxId}. Available: ${assets.map((a) => a.id).join(', ')}`);
+      const { abs, proj } = await readProject(args.projectPath);
+      proj.media = proj.media || [];
+      proj.tracks = proj.tracks || defaultTracks();
+      proj.clips = proj.clips || [];
+
+      if (!proj.tracks.some((t) => t.id === 'a2')) {
+        proj.tracks.push({ id: 'a2', name: 'A2 (SFX)', kind: 'audio', order: -2, muted: false, solo: false, hidden: false, locked: false, volume: 1, pan: 0, autoSilenceDrop: false });
+      }
+      let asset = proj.media.find((m) => m.path.toLowerCase() === sfx.path.toLowerCase());
+      if (!asset) {
+        asset = await probeMediaFile(sfx.path);
+        proj.media.push(asset);
+      }
+      const clip = {
+        id: uid('sfx'), trackId: 'a2', mediaId: asset.id, kind: 'audio', name: sfx.name,
+        startSec: Math.max(0, Number(args.startSec || 0)), durationSec: asset.durationSec, sourceInSec: 0, sourceDurationSec: asset.durationSec,
+        speed: 1, volume: args.volume ?? 0.9, muted: false, fadeInSec: 0, fadeOutSec: 0.04, linkedToClipId: null,
+        transform: defaultTransform(), color: defaultColorGrade(), keyframes: {}, audioFx: defaultAudioFx(), transitionIn: null, transitionOut: null, text: null, graphic: null,
+      };
+      proj.clips.push(clip);
+      await writeProjectAtomic(abs, proj);
+      const reloadRes = args.reloadInApp ? await openProjectInApp(abs, false) : null;
+      return { addedClipId: clip.id, sfx: sfx.id, startSec: clip.startSec, trackId: 'a2', reloadRes };
+    }
+
+    case 'vektor_list_bgm':
+      return ensureAndListBgm();
+
+    case 'vektor_add_bgm': {
+      const { assets } = await ensureAndListBgm();
+      const bgm = assets.find((a) => a.id === args.bgmId || a.name.toLowerCase() === String(args.bgmId).toLowerCase());
+      if (!bgm) throw new Error(`BGM not found: ${args.bgmId}. Available: ${assets.map((a) => a.id).join(', ')}`);
+      const { abs, proj } = await readProject(args.projectPath);
+      proj.media = proj.media || [];
+      proj.tracks = proj.tracks || defaultTracks();
+      proj.clips = proj.clips || [];
+
+      let a1 = proj.tracks.find((t) => t.id === 'a1');
+      if (!a1) {
+        a1 = { id: 'a1', name: 'A1 (BGM)', kind: 'audio', order: -1, muted: false, solo: false, hidden: false, locked: false, volume: 1, pan: 0, autoSilenceDrop: true };
+        proj.tracks.push(a1);
+      }
+      if (args.autoSilenceDrop !== false) a1.autoSilenceDrop = true;
+
+      let asset = proj.media.find((m) => m.path.toLowerCase() === bgm.path.toLowerCase());
+      if (!asset) {
+        asset = await probeMediaFile(bgm.path);
+        proj.media.push(asset);
+      }
+
+      const timelineDur = (proj.clips || []).reduce((m, c) => Math.max(m, (c.startSec || 0) + (c.durationSec || 0)), 0);
+      const startSec = Math.max(0, Number(args.startSec ?? 0));
+      const totalWanted = Math.max(0.5, Number(args.durationSec ?? (timelineDur > 0.5 ? timelineDur - startSec : asset.durationSec)));
+      const vol = args.volume !== undefined ? Number(args.volume) : 0.38;
+
+      const addedClipIds = [];
+      let cursor = startSec;
+      let remaining = totalWanted;
+      while (remaining > 0.05) {
+        const segDur = Math.min(remaining, asset.durationSec);
+        const clip = {
+          id: uid('bgm'),
+          trackId: 'a1',
+          mediaId: asset.id,
+          kind: 'audio',
+          name: bgm.name,
+          startSec: Math.round(cursor * 1000) / 1000,
+          durationSec: Math.round(segDur * 1000) / 1000,
+          sourceInSec: 0,
+          sourceDurationSec: asset.durationSec,
+          speed: 1,
+          volume: vol,
+          muted: false,
+          fadeInSec: cursor === startSec ? 0.15 : 0.04,
+          fadeOutSec: remaining <= asset.durationSec + 0.05 ? 0.35 : 0.04,
+          linkedToClipId: null,
+          transform: defaultTransform(),
+          color: defaultColorGrade(),
+          keyframes: {},
+          audioFx: defaultAudioFx(),
+          transitionIn: null,
+          transitionOut: null,
+          text: null,
+          graphic: null,
+        };
+        proj.clips.push(clip);
+        addedClipIds.push(clip.id);
+        cursor += segDur;
+        remaining -= segDur;
+      }
+
+      await writeProjectAtomic(abs, proj);
+      const reloadRes = args.reloadInApp ? await openProjectInApp(abs, false) : null;
+      return { bgm: bgm.id, trackId: 'a1', autoSilenceDrop: Boolean(a1.autoSilenceDrop), addedClipIds, totalDurationSec: totalWanted, reloadRes };
+    }
+
+    case 'vektor_extract_freeze_frame': {
+      const bins = getBinaries();
+      if (!bins.ffmpeg) throw new Error('ffmpeg.exe not found');
+      const src = path.isAbsolute(args.mediaPath) ? args.mediaPath : path.resolve(WORKSPACE, args.mediaPath);
+      const outDir = path.join(WORKSPACE, 'clips');
+      await fsp.mkdir(outDir, { recursive: true });
+      const outPath = args.outputPath ? resolveProjectPath(args.outputPath) : path.join(outDir, `freeze_${Math.round(args.timeSec * 100)}.png`);
+      await execFileAsync(bins.ffmpeg, ['-y', '-hide_banner', '-loglevel', 'error', '-ss', String(args.timeSec), '-i', src, '-frames:v', '1', outPath], { windowsHide: true });
+      return { freezeFramePath: outPath, timeSec: args.timeSec };
+    }
+
+    case 'vektor_fetch_vod_info': {
+      const bins = getBinaries();
+      if (!bins.ytDlp) throw new Error('yt-dlp.exe not installed. Run scripts/setup-clipping-tools.ps1 first.');
+      const { stdout } = await execFileAsync(
+        bins.ytDlp,
+        ['--dump-single-json', '--skip-download', '--no-warnings', '--no-playlist', args.url],
+        { windowsHide: true, timeout: 60_000, maxBuffer: 16 * 1024 * 1024 }
+      );
+      const info = JSON.parse(stdout);
+      const heatmap = (info.heatmap || [])
+        .map((h) => ({ startSec: Math.round(h.start_time * 10) / 10, endSec: Math.round(h.end_time * 10) / 10, score: Math.round(h.value * 1000) / 1000 }))
+        .sort((a, b) => b.score - a.score)
+        .slice(0, 10);
+      const subLangs = Object.keys(info.subtitles || {});
+      const autoSubLangs = Object.keys(info.automatic_captions || {});
+      const hasIndonesianSubs = subLangs.some((l) => l.startsWith('id')) || autoSubLangs.some((l) => l.startsWith('id'));
+      return {
+        title: info.title,
+        channel: info.channel || info.uploader,
+        durationSec: info.duration,
+        language: info.language || null,
+        webpageUrl: info.webpage_url || args.url,
+        hasIndonesianSubs,
+        availableSubs: subLangs.slice(0, 10),
+        hasHeatmap: heatmap.length > 0,
+        topHeatmapPeaks: heatmap,
+        chapters: (info.chapters || []).slice(0, 20),
+      };
+    }
+
+    case 'vektor_download_section': {
+      const bins = getBinaries();
+      if (!bins.ytDlp) throw new Error('yt-dlp.exe not installed.');
+      if (!bins.ffmpeg || !bins.ffprobe) throw new Error('ffmpeg.exe / ffprobe.exe not found.');
+
+      const clipsDir = args.outputDir ? resolveProjectPath(args.outputDir) : path.join(WORKSPACE, 'clips');
+      await fsp.mkdir(clipsDir, { recursive: true });
+      const startSec = Math.max(0, Number(args.startSec));
+      const endSec = Math.max(startSec + 0.5, Number(args.endSec));
+      const reqDur = endSec - startSec;
+      const safeName = (args.outputName || `clip_${Math.round(startSec)}_${Math.round(endSec)}`).replace(/[^a-zA-Z0-9_-]/g, '_');
+      const outPath = path.join(clipsDir, `${safeName}.mp4`);
+      const prefer1440p = args.prefer1440p !== false;
+      const audioLang = args.audioLang || 'original';
+      const accurateTrim = args.accurateTrim !== false;
+
+      // 1. Inspect format metadata FIRST via `yt-dlp -J` to block AV1 (399/400) & reject dubbed-auto audio!
+      const metaArgs = ['--dump-single-json', '--skip-download', '--no-warnings', '--no-playlist'];
+      if (prefer1440p) metaArgs.push('--js-runtimes', 'node');
+      metaArgs.push(args.url);
+      const { stdout: metaOut } = await execFileAsync(bins.ytDlp, metaArgs, {
+        windowsHide: true,
+        timeout: 60_000,
+        maxBuffer: 24 * 1024 * 1024,
+      });
+      const info = JSON.parse(metaOut);
+      const sel = selectSafeVodFormats(info, { prefer1440p, audioLang });
+
+      const tmpDir = path.join(os.tmpdir(), `vektor_dl_${Date.now()}_${process.pid}`);
+      await fsp.mkdir(tmpDir, { recursive: true });
+      let method = 'direct-dash-pts-aligned';
+      let actualStartVodSec = startSec;
+
+      try {
+        const canDirectDash =
+          accurateTrim &&
+          sel.videoFmt?.url &&
+          sel.audioFmt?.url &&
+          !String(sel.videoFmt.protocol || '').includes('m3u8') &&
+          !String(sel.audioFmt.protocol || '').includes('m3u8');
+
+        let directOk = false;
+        if (canDirectDash) {
+          try {
+            const buildHeadersArg = (hdrs) => {
+              if (!hdrs) return null;
+              return Object.entries(hdrs).map(([k, v]) => `${k}: ${v}`).join('\r\n') + '\r\n';
+            };
+            const vHdr = buildHeadersArg(sel.videoFmt.http_headers || info.http_headers);
+            const aHdr = buildHeadersArg(sel.audioFmt.http_headers || info.http_headers);
+            const tmpVid = path.join(tmpDir, 'vid.mkv');
+            const tmpAud = path.join(tmpDir, 'aud.m4a');
+
+            // Step A: Stream-copy video with -copyts so we read the EXACT preceding VP9/H264 keyframe VOD PTS!
+            const vArgs = ['-y', '-hide_banner', '-loglevel', 'error', '-nostdin'];
+            if (vHdr) vArgs.push('-headers', vHdr);
+            vArgs.push('-ss', startSec.toFixed(3), '-t', reqDur.toFixed(3), '-i', sel.videoFmt.url, '-copyts', '-c:v', 'copy', '-an', tmpVid);
+            await execFileAsync(bins.ffmpeg, vArgs, { windowsHide: true, timeout: 180_000 });
+
+            // Read exact first video packet PTS in original VOD timeline
+            const { stdout: pktJson } = await execFileAsync(
+              bins.ffprobe,
+              ['-v', 'quiet', '-select_streams', 'v:0', '-read_intervals', '%+#3', '-show_packets', '-show_entries', 'packet=pts_time:format=duration', '-print_format', 'json', tmpVid],
+              { windowsHide: true, maxBuffer: 4 * 1024 * 1024 }
+            );
+            const pktParsed = JSON.parse(pktJson);
+            const firstPts = parseFloat(pktParsed.packets?.[0]?.pts_time ?? '');
+            const vMeta = await probeStreamStartPts(bins.ffprobe, tmpVid);
+            actualStartVodSec = Number.isFinite(firstPts) && firstPts >= 0 ? firstPts : (vMeta.vStart > 0 ? vMeta.vStart : startSec);
+            const actualVidDur = Math.max(reqDur, vMeta.vDur || vMeta.formatDur || reqDur);
+
+            // Step B: Sample-accurate audio aligned to exact `actualStartVodSec` (zero 5.965s keyframe drift!)
+            const aPreSeek = Math.max(0, actualStartVodSec - 0.5);
+            const aFineTrim = Math.max(0, actualStartVodSec - aPreSeek);
+            const aArgs = ['-y', '-hide_banner', '-loglevel', 'error', '-nostdin'];
+            if (aHdr) aArgs.push('-headers', aHdr);
+            aArgs.push(
+              '-ss', aPreSeek.toFixed(4),
+              '-t', (actualVidDur + aFineTrim + 0.5).toFixed(4),
+              '-i', sel.audioFmt.url,
+              '-ss', aFineTrim.toFixed(4),
+              '-t', actualVidDur.toFixed(4),
+              '-vn', '-c:a', 'aac', '-b:a', '192k', '-ar', '48000', '-ac', '2',
+              tmpAud
+            );
+            await execFileAsync(bins.ffmpeg, aArgs, { windowsHide: true, timeout: 120_000 });
+
+            // Step C: Normalize tmpVid timestamps to exact 0.000 (stream-copy, ~5ms), then mux with sample-accurate tmpAud!
+            const tmpVidZero = path.join(tmpDir, 'vid_zero.mkv');
+            await execFileAsync(
+              bins.ffmpeg,
+              [
+                '-y', '-hide_banner', '-loglevel', 'error', '-nostdin',
+                '-i', tmpVid, '-c:v', 'copy', '-avoid_negative_ts', 'make_zero', tmpVidZero,
+              ],
+              { windowsHide: true, timeout: 60_000 }
+            );
+            await execFileAsync(
+              bins.ffmpeg,
+              [
+                '-y', '-hide_banner', '-loglevel', 'error', '-nostdin',
+                '-i', tmpVidZero, '-i', tmpAud,
+                '-map', '0:v:0', '-map', '1:a:0',
+                '-c', 'copy', '-avoid_negative_ts', 'make_zero', '-shortest',
+                '-movflags', '+faststart', outPath,
+              ],
+              { windowsHide: true, timeout: 60_000 }
+            );
+            directOk = fs.existsSync(outPath) && fs.statSync(outPath).size > 4096;
+          } catch {
+            directOk = false;
+          }
+        }
+
+        if (!directOk) {
+          // Resilient fallback: yt-dlp --download-sections using exact validated non-AV1 & original-audio format IDs!
+          method = 'yt-dlp-validated-formats';
+          const section = `*${startSec.toFixed(2)}-${endSec.toFixed(2)}`;
+          const rawOut = path.join(tmpDir, 'raw_section.mp4');
+          const fmtExpr =
+            sel.videoFmt && sel.audioFmt
+              ? `${sel.videoFmt.format_id}+${sel.audioFmt.format_id}`
+              : prefer1440p
+                ? '308+140/bv*[height<=1440][vcodec!=av01][vcodec^=vp9]+ba[ext=m4a]/bv*[height<=1440][vcodec!=av01][vcodec^=avc]+ba[ext=m4a]/b[vcodec!=av01]'
+                : '299+140/bv*[height<=1080][vcodec!=av01][vcodec^=avc]+ba[ext=m4a]/b[vcodec!=av01]';
+          const dlArgs = ['--no-warnings', '--no-playlist', '--force-overwrites'];
+          if (prefer1440p) dlArgs.push('--js-runtimes', 'node');
+          dlArgs.push('--download-sections', section, '-f', fmtExpr, '--merge-output-format', 'mp4', '--ffmpeg-location', path.dirname(bins.ffmpeg), '-o', rawOut, args.url);
+          await execFileAsync(bins.ytDlp, dlArgs, { windowsHide: true, timeout: 240_000, maxBuffer: 16 * 1024 * 1024 });
+
+          if (accurateTrim) {
+            const pts = await probeStreamStartPts(bins.ffprobe, rawOut);
+            const offset = pts.aStart - pts.vStart;
+            const normArgs = ['-y', '-hide_banner', '-loglevel', 'error', '-nostdin', '-i', rawOut];
+            if (Math.abs(offset) > 0.015) {
+              // Trim leading desynced pad so output begins cleanly synced at 0.000
+              const cut = Math.max(0, offset);
+              normArgs.push('-ss', cut.toFixed(4));
+              actualStartVodSec = startSec;
+            }
+            normArgs.push('-c:v', 'copy', '-c:a', 'aac', '-b:a', '192k', '-avoid_negative_ts', 'make_zero', '-movflags', '+faststart', outPath);
+            await execFileAsync(bins.ffmpeg, normArgs, { windowsHide: true, timeout: 90_000 });
+          } else {
+            await fsp.copyFile(rawOut, outPath);
+          }
+        }
+      } finally {
+        await fsp.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+      }
+
+      const probed = await probeMediaFile(outPath);
+      const finalPts = await probeStreamStartPts(bins.ffprobe, outPath);
+      const avOffsetMs = Math.round(Math.abs(finalPts.aStart - finalPts.vStart) * 10000) / 10;
+
+      return {
+        path: outPath,
+        downloadedPath: outPath,
+        requestedStartSec: startSec,
+        actualStartVodSec: Math.round(actualStartVodSec * 1000) / 1000,
+        durationSec: Math.round(probed.durationSec * 1000) / 1000,
+        videoCodec: probed.videoCodec,
+        width: probed.width,
+        height: probed.height,
+        fps: probed.fps,
+        audioLang: sel.audioLangDetected,
+        audioIsOriginal: sel.audioIsOriginal,
+        rejectedDubbedTracks: sel.rejectedDubbedCount,
+        videoFormatId: sel.videoFmt?.format_id || null,
+        audioFormatId: sel.audioFmt?.format_id || null,
+        avOffsetMs,
+        method,
+        media: probed,
+      };
+    }
+
+    case 'vektor_find_highlights': {
+      const clipDur = Number(args.clipDurationSec || 35);
+      const topN = Number(args.topN || 5);
+      const bins = getBinaries();
+
+      if (args.url) {
+        if (!bins.ytDlp) throw new Error('yt-dlp.exe not installed.');
+        const { stdout } = await execFileAsync(
+          bins.ytDlp,
+          ['--dump-single-json', '--skip-download', '--no-warnings', '--no-playlist', args.url],
+          { windowsHide: true, timeout: 60_000, maxBuffer: 16 * 1024 * 1024 }
+        );
+        const info = JSON.parse(stdout);
+        const dur = Number(info.duration || 0);
+        const candidates = [];
+
+        for (const h of info.heatmap || []) {
+          const mid = (h.start_time + h.end_time) / 2;
+          const s = Math.max(0, mid - clipDur * 0.35);
+          const e = Math.min(dur || mid + clipDur, s + clipDur);
+          candidates.push({ startSec: Math.round(s * 10) / 10, endSec: Math.round(e * 10) / 10, score: h.value, reason: `Most Replayed peak (${Math.round(h.value * 100)}%)` });
+        }
+
+        const tmpSubDir = path.join(os.tmpdir(), `vektor_hl_${Date.now()}`);
+        await fsp.mkdir(tmpSubDir, { recursive: true });
+        try {
+          for (const subLang of ['id', 'en']) {
+            try {
+              await execFileAsync(
+                bins.ytDlp,
+                ['--skip-download', '--write-subs', '--write-auto-subs', '--sub-langs', subLang, '--sub-format', 'json3', '--no-warnings', '-o', path.join(tmpSubDir, 'sub'), args.url],
+                { windowsHide: true, timeout: 90_000 }
+              );
+              if ((await fsp.readdir(tmpSubDir)).some((f) => f.endsWith('.json3'))) break;
+            } catch { /* next */ }
+          }
+          const subFiles = (await fsp.readdir(tmpSubDir)).filter((f) => f.endsWith('.json3'));
+          const chosen = subFiles.find((f) => f.includes('.id')) || subFiles[0];
+          if (chosen) {
+            const j3 = JSON.parse(await fsp.readFile(path.join(tmpSubDir, chosen), 'utf8'));
+            const words = parseJson3Words(j3, 0, Infinity);
+            const bucketSec = 10;
+            const buckets = new Map();
+            for (const w of words) {
+              const b = Math.floor(w.startSec / bucketSec);
+              const cur = buckets.get(b) || { hits: 0, words: [] };
+              if (w.emphasis) cur.hits += 1;
+              if (cur.words.length < 18) cur.words.push(w.word);
+              buckets.set(b, cur);
+            }
+            for (const [b, data] of buckets.entries()) {
+              if (data.hits >= 2) {
+                const s = Math.max(0, b * bucketSec - 5);
+                const e = Math.min(dur || s + clipDur, s + clipDur);
+                candidates.push({
+                  startSec: s,
+                  endSec: Math.round(e * 10) / 10,
+                  score: 0.4 + Math.min(0.6, data.hits * 0.14),
+                  reason: `ID hype/reaction burst (${data.hits} triggers): "${data.words.join(' ')}"`,
+                });
+              }
+            }
+          }
+        } catch { /* optional */ }
+        finally {
+          await fsp.rm(tmpSubDir, { recursive: true, force: true }).catch(() => {});
+        }
+
+        candidates.sort((a, b) => b.score - a.score);
+        const picked = [];
+        for (const c of candidates) {
+          if (picked.some((p) => Math.abs(p.startSec - c.startSec) < clipDur * 0.55)) continue;
+          picked.push({ ...c, score: Math.round(c.score * 100) / 100 });
+          if (picked.length >= topN) break;
+        }
+        return { title: info.title, durationSec: dur, highlights: picked };
+      }
+
+      if (args.filePath) {
+        if (!bins.ffmpeg) throw new Error('ffmpeg.exe not found');
+        // Reuse fast O(N) PCM beat analyzer instead of slow FFmpeg stderr text parsing!
+        const res = await analyzeBeatsFast(bins, { mediaPath: args.filePath, windowMs: 50 });
+        const peaks = res.screamPeaks.slice(0, topN).map((pk) => {
+          const s = Math.max(0, pk.peakSec - clipDur * 0.35);
+          return {
+            startSec: Math.round(s * 10) / 10,
+            endSec: Math.round((s + clipDur) * 10) / 10,
+            peakSec: pk.peakSec,
+            rmsDb: pk.peakRmsDb,
+            reason: `Loud audio reaction spike (${pk.peakRmsDb} dB, +${pk.prominenceDb} dB prominence)`,
+          };
+        });
+        return { filePath: res.mediaPath, highlights: peaks, elapsedMs: res.elapsedMs };
+      }
+      throw new Error('Provide either url or filePath');
+    }
+
+    case 'vektor_detect_silence': {
+      const bins = getBinaries();
+      if (!bins.ffmpeg) throw new Error('ffmpeg.exe not found');
+      const abs = path.isAbsolute(args.filePath) ? args.filePath : path.resolve(WORKSPACE, args.filePath);
+      const noise = args.noiseDb ?? -32;
+      const minD = args.minSilenceSec ?? 0.6;
+      const { stderr } = await execFileAsync(
+        bins.ffmpeg,
+        ['-hide_banner', '-i', abs, '-vn', '-af', `silencedetect=noise=${noise}dB:d=${minD}`, '-f', 'null', '-'],
+        { windowsHide: true, maxBuffer: 8 * 1024 * 1024 }
+      );
+      const silences = [];
+      let curStart = null;
+      for (const line of stderr.split(/\r?\n/)) {
+        const sm = line.match(/silence_start:\s*([0-9.]+)/);
+        if (sm) curStart = parseFloat(sm[1]);
+        const em = line.match(/silence_end:\s*([0-9.]+)\s*\|\s*silence_duration:\s*([0-9.]+)/);
+        if (em && curStart !== null) {
+          silences.push({ startSec: Math.round(curStart * 1000) / 1000, endSec: Math.round(parseFloat(em[1]) * 1000) / 1000, durationSec: Math.round(parseFloat(em[2]) * 1000) / 1000 });
+          curStart = null;
+        }
+      }
+      return { filePath: abs, silenceCount: silences.length, silences };
+    }
+
+    case 'vektor_auto_caption': {
+      const { abs, proj } = await readProject(args.projectPath);
+      const bins = getBinaries();
+      const preset = args.captionPreset || proj.captionStyle?.preset || 'hormozi-pop';
+      const maxWords = args.maxWordsPerCue || (preset === 'hyper-meme' ? 3 : preset === 'hormozi-pop' ? 4 : 5);
+      const lang = args.language || 'id';
+      let cues = null;
+      let engine = '';
+
+      if (args.youtubeUrl && bins.ytDlp) {
+        const tmpSub = path.join(os.tmpdir(), `vektor_sub_${Date.now()}`);
+        await fsp.mkdir(tmpSub, { recursive: true });
+        try {
+          for (const subLang of [lang, 'id', 'en']) {
+            try {
+              await execFileAsync(
+                bins.ytDlp,
+                ['--skip-download', '--write-subs', '--write-auto-subs', '--sub-langs', subLang, '--sub-format', 'json3', '--no-warnings', '-o', path.join(tmpSub, 'cap'), args.youtubeUrl],
+                { windowsHide: true, timeout: 90_000 }
+              );
+              if ((await fsp.readdir(tmpSub)).some((f) => f.endsWith('.json3'))) break;
+            } catch { /* next */ }
+          }
+          const files = (await fsp.readdir(tmpSub)).filter((f) => f.endsWith('.json3'));
+          const chosen = files.find((f) => f.includes(`.${lang}`)) || files.find((f) => f.includes('.id')) || files[0];
+          if (chosen) {
+            const j3 = JSON.parse(await fsp.readFile(path.join(tmpSub, chosen), 'utf8'));
+            const words = parseJson3Words(j3, Number(args.clipStartSec || 0), args.clipEndSec ? Number(args.clipEndSec) : Infinity);
+            if (words.length > 0) {
+              cues = groupWordsIntoCues(words, maxWords);
+              engine = `youtube-json3 (${chosen})`;
+            }
+          }
+        } catch { /* fallback */ }
+        finally {
+          await fsp.rm(tmpSub, { recursive: true, force: true }).catch(() => {});
+        }
+      }
+
+      if (!cues) {
+        if (!bins.whisperPython || !bins.transcribeScript) {
+          throw new Error('Local faster-whisper not ready. Pass youtubeUrl for instant json3 subs or run scripts/setup-clipping-tools.ps1.');
+        }
+        const mediaTarget =
+          args.mediaPath ||
+          (proj.media || []).find((m) => m.hasAudio || m.mediaType === 'video' || m.mediaType === 'audio')?.path;
+        if (!mediaTarget) throw new Error('No audio/video media found to transcribe.');
+        const absMedia = path.isAbsolute(mediaTarget) ? mediaTarget : path.resolve(WORKSPACE, mediaTarget);
+        // Tier 3 Guardrail: default to lightweight "base" instead of heavy "small" on 8 GB RAM CPU
+        const model = args.whisperModel || 'base';
+        const { stdout } = await execFileAsync(
+          bins.whisperPython,
+          [bins.transcribeScript, absMedia, '--model', model, '--language', lang, '--max-words', String(maxWords)],
+          { windowsHide: true, timeout: 120_000, maxBuffer: 16 * 1024 * 1024 }
+        );
+        const res = JSON.parse(stdout);
+        cues = res.cues || [];
+        engine = `faster-whisper (${model}, lang=${res.language || lang})`;
+      }
+
+      proj.captions = cues;
+      proj.captionStyle = defaultCaptionStyle(preset);
+      await writeProjectAtomic(abs, proj);
+      const reloadRes = args.reloadInApp ? await openProjectInApp(abs, false) : null;
+      const captionWarnings = lintProjectCaptions(proj);
+      return { engine, captionPreset: preset, cueCount: cues.length, sampleCues: cues.slice(0, 6), captionWarnings, reloadRes };
+    }
+
+    case 'vektor_apply_clip_style': {
+      const { abs, proj } = await readProject(args.projectPath);
+      const style = args.style;
+      proj.width = 1080;
+      proj.height = 1920;
+      proj.tracks = proj.tracks || defaultTracks();
+      proj.clips = proj.clips || [];
+
+      const v1Clips = proj.clips.filter((c) => c.trackId === 'v1' && c.kind === 'video').sort((a, b) => a.startSec - b.startSec);
+      const sfxAdded = [];
+
+      if (style === 'normal-short') {
+        proj.backgroundFill = 'blur';
+        proj.captionStyle = defaultCaptionStyle('clean-auto');
+        for (const c of v1Clips) {
+          c.audioFx = { ...(c.audioFx || defaultAudioFx()), normalize: true };
+        }
+      } else if (style === 'creator-pop') {
+        proj.backgroundFill = 'blur';
+        proj.captionStyle = defaultCaptionStyle('hormozi-pop');
+        for (const c of v1Clips) {
+          c.audioFx = { ...(c.audioFx || defaultAudioFx()), normalize: true, highpassHz: 80 };
+          c.keyframes = c.keyframes || {};
+          c.keyframes.scale = [
+            { id: uid('kf'), timeOffsetSec: 0, value: 1.0, easing: 'linear' },
+            { id: uid('kf'), timeOffsetSec: c.durationSec, value: 1.1, easing: 'easeOut' },
+          ];
+        }
+      } else if (style === 'hyper-meme') {
+        proj.backgroundFill = 'blur';
+        proj.captionStyle = defaultCaptionStyle('hyper-meme');
+        let beats = Array.isArray(args.beatTimesSec) && args.beatTimesSec.length > 0 ? [...args.beatTimesSec] : [];
+        if (beats.length === 0) {
+          for (const cap of proj.captions || []) {
+            for (const w of cap.words || []) {
+              if (w.emphasis && !beats.some((b) => Math.abs(b - w.startSec) < 2.2)) {
+                beats.push(w.startSec);
+              }
+            }
+          }
+          if (beats.length === 0 && v1Clips.length > 0) {
+            const d = v1Clips[0].durationSec;
+            beats = [d * 0.25, d * 0.55, d * 0.8].filter((t) => t > 0.3 && t < d - 0.3);
+          }
+        }
+        beats = beats.slice(0, 6);
+
+        for (const c of v1Clips) {
+          c.audioFx = { ...(c.audioFx || defaultAudioFx()), normalize: true, highpassHz: 85, eqHighDb: 2.0 };
+          c.transitionIn = { kind: 'flash-white', durationSec: 0.16 };
+          const localBeats = beats.filter((t) => t > c.startSec + 0.15 && t < c.startSec + c.durationSec - 0.25).map((t) => t - c.startSec);
+          if (localBeats.length > 0) {
+            const scKfs = [{ id: uid('kf'), timeOffsetSec: 0, value: 1.04, easing: 'linear' }];
+            for (const bt of localBeats) {
+              scKfs.push({ id: uid('kf'), timeOffsetSec: Math.max(0.05, bt - 0.06), value: 1.04, easing: 'linear' });
+              scKfs.push({ id: uid('kf'), timeOffsetSec: bt + 0.14, value: 1.28, easing: 'easeOutBack' });
+              scKfs.push({ id: uid('kf'), timeOffsetSec: Math.min(c.durationSec, bt + 0.6), value: 1.06, easing: 'easeInOut' });
+            }
+            c.keyframes = { ...(c.keyframes || {}), scale: scKfs };
+            c.transform = { ...(c.transform || defaultTransform()), shake: 0.36, shakeMode: 'impact-burst' };
+          }
+        }
+
+        const { assets: sfxAssets } = await ensureAndListSfx();
+        if (!proj.tracks.some((t) => t.id === 'a2')) {
+          proj.tracks.push({ id: 'a2', name: 'A2 (SFX)', kind: 'audio', order: -2, muted: false, solo: false, hidden: false, locked: false, volume: 1, pan: 0, autoSilenceDrop: false });
+        }
+        const a1 = proj.tracks.find((t) => t.id === 'a1');
+        if (a1) a1.autoSilenceDrop = true;
+        const cycle = ['vine-boom', 'sub-thud', 'pop-click', 'subtle-swoosh'];
+        for (let i = 0; i < beats.length; i++) {
+          const wanted = sfxAssets.find((a) => a.id === cycle[i % cycle.length]);
+          if (!wanted) continue;
+          let asset = (proj.media || []).find((m) => m.path.toLowerCase() === wanted.path.toLowerCase());
+          if (!asset) {
+            asset = await probeMediaFile(wanted.path);
+            proj.media.push(asset);
+          }
+          proj.clips.push({
+            id: uid('sfx'), trackId: 'a2', mediaId: asset.id, kind: 'audio', name: wanted.name,
+            startSec: Math.max(0, beats[i] - 0.04), durationSec: asset.durationSec, sourceInSec: 0, sourceDurationSec: asset.durationSec,
+            speed: 1, volume: 0.82, muted: false, fadeInSec: 0, fadeOutSec: 0.04, linkedToClipId: null,
+            transform: defaultTransform(), color: defaultColorGrade(), keyframes: {}, audioFx: defaultAudioFx(), transitionIn: null, transitionOut: null, text: null, graphic: null,
+          });
+          sfxAdded.push({ sfx: wanted.id, atSec: Math.round(beats[i] * 100) / 100 });
+        }
+      } else if (style === 'gaming-splitscreen') {
+        proj.backgroundFill = 'black';
+        proj.captionStyle = { ...defaultCaptionStyle('hormozi-pop'), yPosition: 0.495 };
+        const splitRatio = 736 / 1920;
+        const corner = args.facecamCorner || 'bottom-right';
+        const faceRects = {
+          'top-left': { x: 0, y: 0, w: 0.28, h: 0.34 },
+          'top-right': { x: 0.72, y: 0, w: 0.28, h: 0.34 },
+          'bottom-left': { x: 0, y: 0.66, w: 0.28, h: 0.34 },
+          'bottom-right': { x: 0.72, y: 0.66, w: 0.28, h: 0.34 },
+        };
+        const fRect = faceRects[corner] || faceRects['bottom-right'];
+
+        for (const c of v1Clips) {
+          const asset = (proj.media || []).find((m) => m.id === c.mediaId);
+          const sw = asset?.width || 1920;
+          const sh = asset?.height || 1080;
+          const gW = sw > 1080 ? Math.min(0.75, 1080 / sw) : 0.65;
+          const gH = sh > 1184 ? Math.min(0.92, 1184 / sh) : 0.88;
+          const gRect = { x: (1 - gW) * 0.5, y: Math.min(0.10, (1 - gH) * 0.55), w: gW, h: gH };
+
+          c.transform = computeSplitPanelTransform(sw, sh, 1080, 1920, fRect, { x: 0, y: 0, w: 1, h: splitRatio }, 1.0);
+          c.muted = true;
+          proj.clips.push({
+            ...JSON.parse(JSON.stringify(c)),
+            id: uid('game'),
+            trackId: 'v2',
+            name: `${c.name} (Gameplay)`,
+            muted: false,
+            audioFx: { ...(c.audioFx || defaultAudioFx()), normalize: true, highpassHz: 85 },
+            transform: computeSplitPanelTransform(sw, sh, 1080, 1920, gRect, { x: 0, y: splitRatio, w: 1, h: 1 - splitRatio }, 1.0),
+          });
+        }
+      }
+
+      await writeProjectAtomic(abs, proj);
+      const reloadRes = args.reloadInApp ? await openProjectInApp(abs, false) : null;
+      return { appliedStyle: style, width: proj.width, height: proj.height, backgroundFill: proj.backgroundFill, captionStyle: proj.captionStyle, sfxAdded, reloadRes };
+    }
+
+    case 'vektor_publish_prep': {
+      const packs = {
+        'id-gaming': '#shorts #klipindo #streamerindo #gamingindo #ngakak #fyp #tiktokindo',
+        'id-meme': '#shorts #memeindo #ngakak #kocak #fyp #fypindo #viralindo',
+        global: '#shorts #clips #gaming #funny #viral #fyp',
+      };
+      const hashtags = packs[args.regionPack || 'id-gaming'] || packs['id-gaming'];
+      const fullCaption = `${args.title}\n\n${args.description || ''}\n\n${hashtags}`.trim();
+      if (args.copyToClipboard) {
+        try {
+          await execFileAsync('powershell', ['-NoProfile', '-Command', `Set-Clipboard -Value @'\n${fullCaption.replace(/'/g, "''")}\n'@`], { windowsHide: true });
+        } catch { /* ignore */ }
+      }
+      return {
+        title: args.title,
+        hashtags,
+        fullCaption,
+        videoPath: args.videoPath ? resolveProjectPath(args.videoPath) : null,
+        youtubeStudioUrl: 'https://studio.youtube.com/',
+        tiktokStudioUrl: 'https://www.tiktok.com/tiktokstudio/upload',
+        copiedToClipboard: Boolean(args.copyToClipboard),
+      };
+    }
+
+    case 'vektor_render_project': {
+      const bins = getBinaries();
+      if (!bins.renderCli) throw new Error('bench_project.exe not found in src-tauri/target/release.');
+      const absProj = resolveProjectPath(args.projectPath);
+      if (!fs.existsSync(absProj)) throw new Error(`Project file not found: ${absProj}`);
+      const baseName = path.basename(absProj, path.extname(absProj));
+      const profile = args.profile || 'master';
+      const outPath = args.outputPath ? resolveProjectPath(args.outputPath) : path.join(os.tmpdir(), `${baseName}_${profile}.mp4`);
+      const codec = args.codec || 'h264_amf';
+      const qp = String(args.qualityQp ?? (profile === 'audit' ? 25 : 20));
+      const mode = args.mode || 'smart';
+
+      const cliArgs = [absProj, outPath, codec, qp, mode];
+      if (profile === 'audit') cliArgs.push('--audit');
+      if (args.drawSafeZones) cliArgs.push('--safe-zones');
+
+      const { stdout, stderr } = await execFileAsync(
+        bins.renderCli,
+        cliArgs,
+        { cwd: WORKSPACE, windowsHide: true, timeout: 600_000, maxBuffer: 8 * 1024 * 1024 }
+      );
+      const masterSizeMb = fs.existsSync(outPath) ? Math.round((fs.statSync(outPath).size / (1024 * 1024)) * 100) / 100 : null;
+
+      // Optional one-click neutral Audit QC copy (720x1280 @ 30fps, -c:a copy, <15 MB)
+      let auditPath = null;
+      let auditSizeMb = null;
+      if (args.alsoExportAuditPath && bins.ffmpeg && fs.existsSync(outPath)) {
+        auditPath = resolveProjectPath(args.alsoExportAuditPath);
+        await fsp.mkdir(path.dirname(auditPath), { recursive: true });
+        const masterProbe = await probeMediaFile(outPath);
+        const isPortrait = masterProbe.height > masterProbe.width;
+        const scaleExpr = isPortrait ? 'scale=720:1280:flags=fast_bilinear,fps=30,format=nv12' : 'scale=1280:720:flags=fast_bilinear,fps=30,format=nv12';
+        const auditArgs = [
+          '-y', '-hide_banner', '-loglevel', 'error', '-nostdin',
+          '-hwaccel', 'd3d11va', '-i', outPath,
+          '-vf', scaleExpr,
+          '-c:v', codec === 'libx264' ? 'libx264' : 'h264_amf',
+        ];
+        if (codec === 'libx264') {
+          auditArgs.push('-preset', 'veryfast', '-crf', '26');
+        } else {
+          auditArgs.push('-usage', 'ultralowlatency', '-quality', 'speed', '-rc', 'cqp', '-qp_i', '25', '-qp_p', '27');
+        }
+        auditArgs.push('-c:a', 'copy', '-movflags', '+faststart', auditPath);
+        try {
+          await execFileAsync(bins.ffmpeg, auditArgs, { windowsHide: true, timeout: 120_000 });
+        } catch {
+          // Software x264 fallback if AMF rejects an unusual input
+          await execFileAsync(
+            bins.ffmpeg,
+            ['-y', '-hide_banner', '-loglevel', 'error', '-nostdin', '-i', outPath, '-vf', scaleExpr.replace(',format=nv12', ',format=yuv420p'), '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '26', '-c:a', 'copy', '-movflags', '+faststart', auditPath],
+            { windowsHide: true, timeout: 120_000 }
+          );
+        }
+        auditSizeMb = fs.existsSync(auditPath) ? Math.round((fs.statSync(auditPath).size / (1024 * 1024)) * 100) / 100 : null;
+      }
+
+      return {
+        projectPath: absProj,
+        outputPath: outPath,
+        profile,
+        drawSafeZones: Boolean(args.drawSafeZones),
+        codec,
+        qualityQp: Number(qp),
+        mode,
+        masterSizeMb,
+        auditPath,
+        auditSizeMb,
+        summary: stdout.trim(),
+        stderr: stderr.trim() || undefined,
+      };
+    }
+
+    default:
+      throw new Error(`Unknown tool: ${name}`);
+  }
+}
+
+function sendResponse(msg) {
+  process.stdout.write(`${JSON.stringify(msg)}\n`);
+}
+
+let buffer = '';
+process.stdin.setEncoding('utf8');
+process.stdin.on('data', async (chunk) => {
+  buffer += chunk;
+  let nl;
+  while ((nl = buffer.indexOf('\n')) !== -1) {
+    const line = buffer.slice(0, nl).trim();
+    buffer = buffer.slice(nl + 1);
+    if (!line) continue;
+    let req;
+    try { req = JSON.parse(line); } catch { continue; }
+    const { id, method, params } = req;
+    if (method === 'notifications/initialized') continue;
+
+    try {
+      if (method === 'initialize') {
+        sendResponse({ jsonrpc: '2.0', id, result: { protocolVersion: (params && params.protocolVersion) || '2024-11-05', capabilities: { tools: {} }, serverInfo: { name: 'vektor_studio', version: '0.3.0' } } });
+      } else if (method === 'ping') {
+        sendResponse({ jsonrpc: '2.0', id, result: {} });
+      } else if (method === 'tools/list') {
+        sendResponse({ jsonrpc: '2.0', id, result: { tools: TOOLS } });
+      } else if (method === 'tools/call') {
+        const result = await handleToolCall(params.name, params.arguments || {});
+        sendResponse({ jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] } });
+      } else if (id !== undefined) {
+        sendResponse({ jsonrpc: '2.0', id, error: { code: -32601, message: `Method not found: ${method}` } });
+      }
+    } catch (err) {
+      if (id !== undefined) {
+        sendResponse({ jsonrpc: '2.0', id, result: { isError: true, content: [{ type: 'text', text: `Error: ${err && err.message ? err.message : String(err)}` }] } });
+      }
+    }
+  }
+});
