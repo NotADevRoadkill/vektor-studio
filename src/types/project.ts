@@ -2,8 +2,25 @@ export type MediaType = 'video' | 'audio' | 'image';
 export type ProxyStatus = 'none' | 'queued' | 'generating' | 'ready' | 'error';
 export type ProxyMode = 'auto' | 'proxy' | 'original';
 export type PreviewScale = 'auto' | 'full' | 'half' | 'quarter';
-export type TrackKind = 'video' | 'audio' | 'text';
-export type ClipKind = 'video' | 'audio' | 'image' | 'text' | 'adjustment' | 'graphic';
+export type TrackKind = 'video' | 'audio' | 'text' | 'fx';
+export type ClipKind = 'video' | 'audio' | 'image' | 'text' | 'adjustment' | 'graphic' | 'effect';
+export type EffectPresetKind = 'impact-burst' | 'punch-zoom' | 'rgb-glitch' | 'vhs-scanline' | 'hard-blackout';
+export type AudioMasterMode = 'passthrough' | 'encode' | 'loudnorm';
+
+export interface EffectConfig {
+  type: EffectPresetKind;
+  intensity?: number;
+  punchScale?: number;
+  easing?: EasingKind;
+  targetTrackId?: string | null;
+  scope?: 'v1' | 'master';
+}
+
+export interface ClipEffect extends EffectConfig {
+  id?: string;
+  startSec: number;
+  durationSec: number;
+}
 export type BlendMode = 'normal' | 'multiply' | 'screen' | 'overlay' | 'add';
 export type MaskShape = 'none' | 'rect' | 'ellipse';
 export type EasingKind = 'linear' | 'easeInOut' | 'easeOut' | 'easeOutBack';
@@ -305,6 +322,8 @@ export interface TimelineClip {
   transitionOut: ClipTransition | null;
   text: TextOverlayStyle | null;
   graphic?: GraphicConfig | null;
+  effect?: EffectConfig | null;
+  effects?: ClipEffect[];
 }
 
 export interface Track {

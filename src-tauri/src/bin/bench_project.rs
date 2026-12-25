@@ -5,8 +5,8 @@ use std::sync::Arc;
 use std::time::Instant;
 use vektor_lib::export::types::{
     ExportAudioFx, ExportCaption, ExportCaptionStyle, ExportChromaKey, ExportClip,
-    ExportColorGrade, ExportGraphicConfig, ExportKeyframes, ExportMask, ExportRequest,
-    ExportTextStyle, ExportTrack, ExportTransform, ExportTransition,
+    ExportClipEffect, ExportColorGrade, ExportEffectConfig, ExportGraphicConfig, ExportKeyframes,
+    ExportMask, ExportRequest, ExportTextStyle, ExportTrack, ExportTransform, ExportTransition,
 };
 use vektor_lib::export::{analyze_lossless_eligibility, run_export_with_handle, ExportController};
 use vektor_lib::ffmpeg::{FfmpegBinaries, MediaInfo};
@@ -29,22 +29,35 @@ struct ProjectFile {
     caption_style: ExportCaptionStyle,
 }
 
+fn default_one() -> f64 {
+    1.0
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ProjectClip {
     id: String,
     track_id: String,
+    #[serde(default)]
     media_id: Option<String>,
     kind: String,
     start_sec: f64,
     duration_sec: f64,
+    #[serde(default)]
     source_in_sec: f64,
+    #[serde(default = "default_one")]
     speed: f64,
+    #[serde(default = "default_one")]
     volume: f64,
+    #[serde(default)]
     muted: bool,
+    #[serde(default)]
     fade_in_sec: f64,
+    #[serde(default)]
     fade_out_sec: f64,
+    #[serde(default)]
     transform: ExportTransform,
+    #[serde(default)]
     color: ExportColorGrade,
     #[serde(default)]
     keyframes: ExportKeyframes,
@@ -54,53 +67,111 @@ struct ProjectClip {
     mask: ExportMask,
     #[serde(default)]
     audio_fx: ExportAudioFx,
+    #[serde(default)]
     transition_in: Option<ExportTransition>,
+    #[serde(default)]
     transition_out: Option<ExportTransition>,
+    #[serde(default)]
     text: Option<ExportTextStyle>,
     #[serde(default)]
     graphic: Option<ExportGraphicConfig>,
+    #[serde(default)]
+    effect: Option<ExportEffectConfig>,
+    #[serde(default)]
+    effects: Vec<ExportClipEffect>,
+}
+
+fn parse_flag_value(args: &[String], flag: &str) -> Option<String> {
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == flag {
+            return args.get(i + 1).cloned();
+        }
+        if let Some(rest) = args[i].strip_prefix(&format!("{flag}=")) {
+            return Some(rest.to_string());
+        }
+        i += 1;
+    }
+    None
 }
 
 #[tokio::main]
 async fn main() {
     let args: Vec<String> = std::env::args().collect();
-    let proj_path = args
-        .get(1)
+    let mut positional: Vec<String> = Vec::new();
+    let mut i = 1;
+    while i < args.len() {
+        let a = &args[i];
+        if matches!(
+            a.as_str(),
+            "--audio-mode" | "--loop-safe-fade-ms" | "--audio-bitrate"
+        ) {
+            i += 2;
+            continue;
+        }
+        if a.starts_with("--") {
+            i += 1;
+            continue;
+        }
+        positional.push(a.clone());
+        i += 1;
+    }
+
+    let proj_path = positional
+        .first()
         .cloned()
         .unwrap_or_else(|| "BenchmarkEdit.vektor".to_string());
-    let out_path = args
+    let out_path = positional.get(1).cloned().unwrap_or_else(|| {
+        std::env::temp_dir()
+            .join("BenchmarkEdit_rendered.mp4")
+            .to_string_lossy()
+            .to_string()
+    });
+    let codec = positional
         .get(2)
         .cloned()
-        .unwrap_or_else(|| {
-            std::env::temp_dir()
-                .join("BenchmarkEdit_rendered.mp4")
-                .to_string_lossy()
-                .to_string()
-        });
-    let codec = args
-        .get(3)
-        .cloned()
         .unwrap_or_else(|| "h264_amf".to_string());
-    let quality_qp: u32 = args
-        .get(4)
+    let quality_qp: u32 = positional
+        .get(3)
         .and_then(|s| s.parse().ok())
         .unwrap_or(20);
-    let mode = args
-        .get(5)
+    let mode = positional
+        .get(4)
         .cloned()
         .unwrap_or_else(|| "smart".to_string());
+
     let flag_safe_zones = args.iter().any(|a| a == "--safe-zones");
     let flag_audit = args.iter().any(|a| a == "--audit");
+    let audio_mode = parse_flag_value(&args, "--audio-mode")
+        .unwrap_or_else(|| "passthrough".to_string());
+    let loop_safe_fade_ms: u32 = parse_flag_value(&args, "--loop-safe-fade-ms")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    let audio_bitrate_override: Option<u32> = parse_flag_value(&args, "--audio-bitrate")
+        .and_then(|s| s.parse().ok());
 
-    let raw = std::fs::read_to_string(&proj_path)
-        .unwrap_or_else(|e| panic!("Failed to read {proj_path}: {e}"));
-    let proj: ProjectFile =
-        serde_json::from_str(&raw).unwrap_or_else(|e| panic!("Invalid .vektor JSON: {e}"));
+    let raw = match std::fs::read_to_string(&proj_path) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("Error: Failed to read {proj_path}: {e}");
+            std::process::exit(1);
+        }
+    };
+    let proj: ProjectFile = match serde_json::from_str(&raw) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("Error: Invalid .vektor JSON in {proj_path}: {e}");
+            std::process::exit(1);
+        }
+    };
 
-    let bins = FfmpegBinaries::discover(None).expect("Portable FFmpeg not found");
+    let Some(bins) = FfmpegBinaries::discover(None) else {
+        eprintln!("Error: Portable FFmpeg not found");
+        std::process::exit(1);
+    };
     println!(
-        "=== Vektor Production Benchmark Harness ===\nProject : {} ({}x{} @ {} fps)\nFFmpeg  : {}\nEncoder : {}\nOutput  : {}",
-        proj.name, proj.width, proj.height, proj.fps, bins.capabilities.ffmpeg_version, codec, out_path
+        "=== Vektor Production Benchmark Harness ===\nProject : {} ({}x{} @ {} fps)\nFFmpeg  : {}\nEncoder : {}\nAudio   : {} (loopFade={}ms)\nOutput  : {}",
+        proj.name, proj.width, proj.height, proj.fps, bins.capabilities.ffmpeg_version, codec, audio_mode, loop_safe_fade_ms, out_path
     );
 
     let mut registry: HashMap<String, MediaInfo> = HashMap::new();
@@ -137,6 +208,8 @@ async fn main() {
                 transition_out: c.transition_out,
                 text: c.text,
                 graphic: c.graphic,
+                effect: c.effect,
+                effects: c.effects,
             }
         })
         .collect();
@@ -151,6 +224,8 @@ async fn main() {
         (proj.width, proj.height, proj.fps, quality_qp)
     };
 
+    let audio_bitrate_kbps = audio_bitrate_override.unwrap_or(if flag_audit { 128 } else { 256 });
+
     let req = ExportRequest {
         output_path: out_path.clone(),
         mode,
@@ -159,7 +234,7 @@ async fn main() {
         fps: out_fps,
         codec,
         quality_qp: out_qp,
-        audio_bitrate_kbps: if flag_audit { 128 } else { 192 },
+        audio_bitrate_kbps,
         total_duration_sec: total_dur,
         range_start_sec: None,
         range_end_sec: None,
@@ -169,26 +244,26 @@ async fn main() {
         background_fill: proj.background_fill.unwrap_or_else(|| "black".to_string()),
         caption_style: proj.caption_style,
         draw_safe_zones: flag_safe_zones,
+        audio_mode,
+        loop_safe_fade_ms,
     };
 
     let analysis = analyze_lossless_eligibility(&req, &registry);
+    let expected_frames = (total_dur * out_fps).round() as u64;
     println!(
-        "Timeline: {:.2}s ({} frames) | Lossless: {} | SmartClean: {}%",
-        total_dur,
-        (total_dur * proj.fps).round() as u64,
-        analysis.eligible,
-        analysis.clean_percent
+        "Timeline: {:.3}s ({} frames) | Lossless: {} | SmartClean: {}%",
+        total_dur, expected_frames, analysis.eligible, analysis.clean_percent
     );
 
     let ctrl = Arc::new(ExportController::default());
     let start = Instant::now();
-    run_export_with_handle(None, &bins, req, &registry, ctrl)
-        .await
-        .expect("Export failed");
+    if let Err(e) = run_export_with_handle(None, &bins, req, &registry, ctrl).await {
+        eprintln!("Error: Export failed: {e}");
+        std::process::exit(1);
+    }
     let elapsed = start.elapsed().as_secs_f64();
 
-    let total_frames = total_dur * proj.fps;
-    let fps_achieved = total_frames / elapsed.max(0.001);
+    let fps_achieved = expected_frames as f64 / elapsed.max(0.001);
     let rt_mult = total_dur / elapsed.max(0.001);
     let size_mb = std::fs::metadata(&out_path)
         .map(|m| m.len() as f64 / (1024.0 * 1024.0))
@@ -200,17 +275,21 @@ async fn main() {
     );
 
     // Probe rendered output to verify video + audio integrity
-    let probe = std::process::Command::new(&bins.ffprobe)
+    if let Ok(probe) = std::process::Command::new(&bins.ffprobe)
         .args([
             "-v",
             "error",
             "-show_entries",
-            "stream=codec_type,codec_name,width,height,r_frame_rate,duration",
+            "stream=codec_type,codec_name,profile,level,width,height,pix_fmt,color_range,color_space,color_primaries,color_transfer,r_frame_rate,nb_frames,duration",
             "-of",
             "compact",
         ])
         .arg(PathBuf::from(&out_path))
         .output()
-        .expect("ffprobe failed");
-    println!("=== Output Probe ===\n{}", String::from_utf8_lossy(&probe.stdout));
+    {
+        println!(
+            "=== Output Probe ===\n{}",
+            String::from_utf8_lossy(&probe.stdout)
+        );
+    }
 }

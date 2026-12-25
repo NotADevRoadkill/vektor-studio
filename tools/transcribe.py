@@ -35,6 +35,31 @@ def is_emphasis_word(word: str) -> bool:
     return False
 
 
+ATOMIC_LABEL_PREFIXES = {
+    "room", "door", "key", "floor", "level", "unit", "apt", "suite", "gate",
+    "cell", "ward", "hall", "cam", "camera", "tape", "log", "file", "rule",
+    "step", "part", "ep", "episode", "chapter", "scene", "day", "night",
+    "shift", "no", "number", "#",
+}
+ATOMIC_TIME_UNIT_SUFFIXES = {
+    "am", "pm", "wib", "wita", "wit", "km/h", "mph", "fps", "hz", "db", "ms",
+    "sec", "min", "hr", "hrs", "hour", "hours", "day", "days", "night", "nights",
+    "percent",
+}
+
+
+def is_atomic_pair(prev_word: str, next_word: str) -> bool:
+    p = re.sub(r"[^a-zA-Z0-9:#]", "", prev_word or "").lower()
+    n = re.sub(r"[^a-zA-Z0-9:#/]", "", next_word or "").lower()
+    if not p or not n:
+        return False
+    if re.fullmatch(r"\d+(:\d{2})?", p) and n in ATOMIC_TIME_UNIT_SUFFIXES:
+        return True
+    if p in ATOMIC_LABEL_PREFIXES and re.fullmatch(r"#?\d+[a-z]?", n):
+        return True
+    return False
+
+
 def group_words_into_cues(words, max_words=4, max_chars=26, max_gap=0.48):
     cues = []
     buf = []
@@ -42,25 +67,40 @@ def group_words_into_cues(words, max_words=4, max_chars=26, max_gap=0.48):
         text = (w["word"] or "").strip()
         if not text:
             continue
-        if buf:
-            gap = w["startSec"] - buf[-1]["endSec"]
-            joined_len = sum(len(x["word"]) + 1 for x in buf) + len(text)
-            ends_punct = buf[-1]["word"][-1:] in ".!?"
-            if len(buf) >= max_words or joined_len > max_chars or gap > max_gap or ends_punct:
-                cues.append({
-                    "id": f"cap_{len(cues) + 1}",
-                    "startSec": round(buf[0]["startSec"], 3),
-                    "endSec": round(max(buf[-1]["endSec"], buf[0]["startSec"] + 0.14), 3),
-                    "text": " ".join(x["word"] for x in buf),
-                    "words": buf,
-                })
-                buf = []
-        buf.append({
+        item = {
             "word": text,
             "startSec": round(float(w["startSec"]), 3),
             "endSec": round(float(w["endSec"]), 3),
             "emphasis": bool(w.get("emphasis", False)),
-        })
+        }
+        if buf:
+            gap = item["startSec"] - buf[-1]["endSec"]
+            joined_len = sum(len(x["word"]) + 1 for x in buf) + len(text)
+            ends_punct = buf[-1]["word"][-1:] in ".!?"
+            atomic = is_atomic_pair(buf[-1]["word"], text)
+            should_break = (len(buf) >= max_words or joined_len > max_chars or gap > max_gap or ends_punct)
+            if should_break:
+                if atomic and not ends_punct and gap <= max_gap:
+                    if len(buf) > 1:
+                        carry = buf.pop()
+                        cues.append({
+                            "id": f"cap_{len(cues) + 1}",
+                            "startSec": round(buf[0]["startSec"], 3),
+                            "endSec": round(max(buf[-1]["endSec"], buf[0]["startSec"] + 0.14), 3),
+                            "text": " ".join(x["word"] for x in buf),
+                            "words": buf,
+                        })
+                        buf = [carry]
+                else:
+                    cues.append({
+                        "id": f"cap_{len(cues) + 1}",
+                        "startSec": round(buf[0]["startSec"], 3),
+                        "endSec": round(max(buf[-1]["endSec"], buf[0]["startSec"] + 0.14), 3),
+                        "text": " ".join(x["word"] for x in buf),
+                        "words": buf,
+                    })
+                    buf = []
+        buf.append(item)
     if buf:
         cues.append({
             "id": f"cap_{len(cues) + 1}",

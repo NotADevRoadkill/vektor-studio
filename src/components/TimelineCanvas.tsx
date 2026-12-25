@@ -50,6 +50,9 @@ export const TimelineCanvas: React.FC = () => {
   const snapGuideSecRef = useRef<number | null>(null);
   const [renderTick, setRenderTick] = useState(0);
   const [ctxMenu, setCtxMenu] = useState<ContextMenuState | null>(null);
+  const [scrollTopPx, setScrollTopPx] = useState(0);
+  const [canvasHeight, setCanvasHeight] = useState(0);
+  const vScrollDragRef = useRef<{ startY: number; startScrollTop: number } | null>(null);
 
   const tracks = useEditorStore((s) => s.tracks);
   const clips = useEditorStore((s) => s.clips);
@@ -105,6 +108,15 @@ export const TimelineCanvas: React.FC = () => {
   const undo = useEditorStore((s) => s.undo);
   const redo = useEditorStore((s) => s.redo);
 
+  const visibleLanesHeight = Math.max(0, canvasHeight - RULER_H);
+  const totalTracksHeight = tracks.length * TRACK_H;
+  const maxScrollTop = Math.max(0, totalTracksHeight - visibleLanesHeight);
+  const effectiveScrollTop = Math.max(0, Math.min(scrollTopPx, maxScrollTop));
+
+  useEffect(() => {
+    setScrollTopPx((prev) => Math.max(0, Math.min(prev, maxScrollTop)));
+  }, [maxScrollTop]);
+
   // Re-render canvas when peaks or sprites finish loading from cache
   useEffect(() => {
     return assetCache.subscribe(() => setRenderTick((n) => n + 1));
@@ -112,7 +124,12 @@ export const TimelineCanvas: React.FC = () => {
 
   // Keep canvas DPR crisp on container resize (observe wrapper divs only to prevent DPR feedback loop)
   useEffect(() => {
-    const obs = new ResizeObserver(() => setRenderTick((n) => n + 1));
+    const syncSize = () => {
+      if (wrapRef.current) setCanvasHeight(wrapRef.current.clientHeight);
+      setRenderTick((n) => n + 1);
+    };
+    syncSize();
+    const obs = new ResizeObserver(syncSize);
     if (wrapRef.current) obs.observe(wrapRef.current);
     if (macroWrapRef.current) obs.observe(macroWrapRef.current);
     return () => obs.disconnect();
@@ -218,71 +235,20 @@ export const TimelineCanvas: React.FC = () => {
     ctx.fillStyle = '#080A0E';
     ctx.fillRect(0, 0, w, h);
 
-    // Track lanes
+    // Track lanes + clips (clipped below the fixed ruler bar)
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(0, RULER_H, w, Math.max(0, h - RULER_H));
+    ctx.clip();
+
     tracks.forEach((tr, idx) => {
-      const y = RULER_H + idx * TRACK_H;
+      const y = RULER_H + idx * TRACK_H - effectiveScrollTop;
+      if (y + TRACK_H < RULER_H || y > h) return;
       ctx.fillStyle = idx % 2 === 0 ? '#0B0E14' : '#0E121A';
       ctx.fillRect(0, y, w, TRACK_H);
       ctx.fillStyle = 'rgba(255,255,255,0.05)';
       ctx.fillRect(0, y + TRACK_H - 1, w, 1);
     });
-
-    // Ruler bar
-    ctx.fillStyle = '#11151E';
-    ctx.fillRect(0, 0, w, RULER_H);
-    ctx.fillStyle = 'rgba(255,255,255,0.08)';
-    ctx.fillRect(0, RULER_H - 1, w, 1);
-
-    // In/Out Range highlight on ruler
-    if (inPointSec !== null || outPointSec !== null) {
-      const s = inPointSec ?? 0;
-      const e = outPointSec ?? getTimelineDuration(clips, captions);
-      const rx1 = s * pixelsPerSecond - scrollLeftPx;
-      const rx2 = e * pixelsPerSecond - scrollLeftPx;
-      ctx.fillStyle = 'rgba(34, 211, 238, 0.2)';
-      ctx.fillRect(rx1, 0, Math.max(2, rx2 - rx1), RULER_H);
-    }
-
-    // Adaptive ruler ticks
-    const stepCandidates = [0.25, 0.5, 1, 2, 5, 10, 15, 30, 60];
-    const majorStep =
-      stepCandidates.find((s) => s * pixelsPerSecond >= 74) ?? 60;
-    const minorStep = majorStep / 4;
-
-    const visStartSec = Math.max(0, Math.floor(scrollLeftPx / pixelsPerSecond / minorStep) * minorStep);
-    const visEndSec = (scrollLeftPx + w) / pixelsPerSecond + majorStep;
-
-    ctx.font = '500 10px "JetBrains Mono", monospace';
-    ctx.textBaseline = 'top';
-
-    for (let t = visStartSec; t <= visEndSec; t += minorStep) {
-      const x = Math.round(t * pixelsPerSecond - scrollLeftPx) + 0.5;
-      if (x < -40 || x > w + 40) continue;
-      const isMajor = Math.abs(t / majorStep - Math.round(t / majorStep)) < 0.01;
-      ctx.strokeStyle = isMajor ? 'rgba(255,255,255,0.24)' : 'rgba(255,255,255,0.09)';
-      ctx.beginPath();
-      ctx.moveTo(x, isMajor ? RULER_H - 10 : RULER_H - 5);
-      ctx.lineTo(x, RULER_H);
-      ctx.stroke();
-
-      if (isMajor) {
-        ctx.fillStyle = '#7E8BA3';
-        ctx.fillText(formatShortTime(t), x + 4, 4);
-      }
-    }
-
-    // Markers on ruler
-    for (const mk of markers) {
-      const x = mk.timeSec * pixelsPerSecond - scrollLeftPx;
-      if (x < -10 || x > w + 10) continue;
-      ctx.fillStyle = mk.color;
-      ctx.beginPath();
-      ctx.moveTo(x, RULER_H - 1);
-      ctx.lineTo(x - 5, RULER_H - 9);
-      ctx.lineTo(x + 5, RULER_H - 9);
-      ctx.closePath();
-      ctx.fill();
-    }
 
     // Clips (virtualized: skip offscreen clips)
     const trackIdxMap = new Map(tracks.map((tr, i) => [tr.id, i]));
@@ -295,8 +261,9 @@ export const TimelineCanvas: React.FC = () => {
       const cw = Math.max(6, clip.durationSec * pixelsPerSecond);
       if (x + cw < 0 || x > w) continue;
 
-      const y = RULER_H + laneIdx * TRACK_H + 4;
+      const y = RULER_H + laneIdx * TRACK_H - effectiveScrollTop + 4;
       const ch = TRACK_H - 8;
+      if (y + ch < RULER_H || y > h) continue;
       const isSelected = clip.id === selectedClipId || selectedClipIds.includes(clip.id);
       const asset = clip.mediaId ? mediaMap.get(clip.mediaId) : undefined;
 
@@ -479,6 +446,65 @@ export const TimelineCanvas: React.FC = () => {
       }
     }
 
+    ctx.restore(); // End below-ruler clip region
+
+    // Ruler bar (fixed at top)
+    ctx.fillStyle = '#11151E';
+    ctx.fillRect(0, 0, w, RULER_H);
+    ctx.fillStyle = 'rgba(255,255,255,0.08)';
+    ctx.fillRect(0, RULER_H - 1, w, 1);
+
+    // In/Out Range highlight on ruler
+    if (inPointSec !== null || outPointSec !== null) {
+      const s = inPointSec ?? 0;
+      const e = outPointSec ?? getTimelineDuration(clips, captions);
+      const rx1 = s * pixelsPerSecond - scrollLeftPx;
+      const rx2 = e * pixelsPerSecond - scrollLeftPx;
+      ctx.fillStyle = 'rgba(34, 211, 238, 0.2)';
+      ctx.fillRect(rx1, 0, Math.max(2, rx2 - rx1), RULER_H);
+    }
+
+    // Adaptive ruler ticks
+    const stepCandidates = [0.25, 0.5, 1, 2, 5, 10, 15, 30, 60];
+    const majorStep =
+      stepCandidates.find((s) => s * pixelsPerSecond >= 74) ?? 60;
+    const minorStep = majorStep / 4;
+
+    const visStartSec = Math.max(0, Math.floor(scrollLeftPx / pixelsPerSecond / minorStep) * minorStep);
+    const visEndSec = (scrollLeftPx + w) / pixelsPerSecond + majorStep;
+
+    ctx.font = '500 10px "JetBrains Mono", monospace';
+    ctx.textBaseline = 'top';
+
+    for (let t = visStartSec; t <= visEndSec; t += minorStep) {
+      const x = Math.round(t * pixelsPerSecond - scrollLeftPx) + 0.5;
+      if (x < -40 || x > w + 40) continue;
+      const isMajor = Math.abs(t / majorStep - Math.round(t / majorStep)) < 0.01;
+      ctx.strokeStyle = isMajor ? 'rgba(255,255,255,0.24)' : 'rgba(255,255,255,0.09)';
+      ctx.beginPath();
+      ctx.moveTo(x, isMajor ? RULER_H - 10 : RULER_H - 5);
+      ctx.lineTo(x, RULER_H);
+      ctx.stroke();
+
+      if (isMajor) {
+        ctx.fillStyle = '#7E8BA3';
+        ctx.fillText(formatShortTime(t), x + 4, 4);
+      }
+    }
+
+    // Markers on ruler
+    for (const mk of markers) {
+      const x = mk.timeSec * pixelsPerSecond - scrollLeftPx;
+      if (x < -10 || x > w + 10) continue;
+      ctx.fillStyle = mk.color;
+      ctx.beginPath();
+      ctx.moveTo(x, RULER_H - 1);
+      ctx.lineTo(x - 5, RULER_H - 9);
+      ctx.lineTo(x + 5, RULER_H - 9);
+      ctx.closePath();
+      ctx.fill();
+    }
+
     // Marquee Box Selection Overlay
     if (dragRef.current?.kind === 'marquee') {
       const m = dragRef.current;
@@ -546,6 +572,7 @@ export const TimelineCanvas: React.FC = () => {
     outPointSec,
     pixelsPerSecond,
     scrollLeftPx,
+    effectiveScrollTop,
     bootstrap,
     renderTick,
   ]);
@@ -582,7 +609,7 @@ export const TimelineCanvas: React.FC = () => {
     y: number
   ): { clip: TimelineClip; edge: 'left' | 'right' | 'body' } | null => {
     if (y < RULER_H) return null;
-    const laneIdx = Math.floor((y - RULER_H) / TRACK_H);
+    const laneIdx = Math.floor((y - RULER_H + effectiveScrollTop) / TRACK_H);
     const track = tracks[laneIdx];
     if (!track) return null;
 
@@ -645,7 +672,7 @@ export const TimelineCanvas: React.FC = () => {
     } else if (hit.clip.kind === 'audio') {
       // Check if grabbing near the horizontal audio volume rubber-band line
       const laneIdx = tracks.findIndex((t) => t.id === hit.clip.trackId);
-      const clipTop = RULER_H + laneIdx * TRACK_H + 4;
+      const clipTop = RULER_H + laneIdx * TRACK_H - effectiveScrollTop + 4;
       const ch = TRACK_H - 8;
       const volNorm = Math.max(0, Math.min(1, hit.clip.volume / 2));
       const lineY = clipTop + ch - 4 - volNorm * (ch - 20);
@@ -711,7 +738,7 @@ export const TimelineCanvas: React.FC = () => {
       if (mx2 - mx1 > 5 || my2 - my1 > 5) {
         const hitIds: string[] = [];
         tracks.forEach((tr, laneIdx) => {
-          const ly1 = RULER_H + laneIdx * TRACK_H + 4;
+          const ly1 = RULER_H + laneIdx * TRACK_H - effectiveScrollTop + 4;
           const ly2 = ly1 + TRACK_H - 8;
           if (ly2 < my1 || ly1 > my2) return;
           for (const c of clips) {
@@ -755,7 +782,7 @@ export const TimelineCanvas: React.FC = () => {
         return;
       }
       const snapped = computeSnappedTime(drag.origStart + totalDeltaSec, drag.clipId);
-      const laneIdx = Math.floor((y - RULER_H) / TRACK_H);
+      const laneIdx = Math.floor((y - RULER_H + effectiveScrollTop) / TRACK_H);
       const hoveredTrack = tracks[laneIdx];
       const clip = clips.find((c) => c.id === drag.clipId);
       let nextTrackId = drag.origTrackId;
@@ -815,9 +842,19 @@ export const TimelineCanvas: React.FC = () => {
       const nextPps = Math.max(8, Math.min(480, pixelsPerSecond * factor));
       const nextScroll = Math.max(0, timeAtCursor * nextPps - mouseX);
       setZoom(nextPps, nextScroll);
-    } else {
+    } else if (e.shiftKey || Math.abs(e.deltaX) > Math.abs(e.deltaY)) {
       const delta = Math.abs(e.deltaX) > Math.abs(e.deltaY) ? e.deltaX : e.deltaY;
       setScrollLeft(scrollLeftPx + delta);
+    } else if (maxScrollTop > 0) {
+      setScrollTopPx((prev) => Math.max(0, Math.min(maxScrollTop, prev + e.deltaY)));
+    } else {
+      setScrollLeft(scrollLeftPx + e.deltaY);
+    }
+  };
+
+  const handleTrackHeadersWheel = (e: React.WheelEvent<HTMLDivElement>) => {
+    if (maxScrollTop > 0) {
+      setScrollTopPx((prev) => Math.max(0, Math.min(maxScrollTop, prev + e.deltaY)));
     }
   };
 
@@ -839,7 +876,7 @@ export const TimelineCanvas: React.FC = () => {
     const x = e.clientX - rect.left;
     const y = e.clientY - rect.top;
     const dropSec = Math.max(0, (x + scrollLeftPx) / pixelsPerSecond);
-    const laneIdx = Math.floor((y - RULER_H) / TRACK_H);
+    const laneIdx = Math.floor((y - RULER_H + effectiveScrollTop) / TRACK_H);
     const hoveredTrack: Track | undefined = tracks[laneIdx];
     const asset = media.find((m) => m.id === mediaId);
     const targetTrack =
@@ -1121,77 +1158,85 @@ export const TimelineCanvas: React.FC = () => {
 
       {/* Main Track Headers + Virtualized Canvas */}
       <div className="timeline-main">
-        <div className="track-headers">
-          {tracks.map((tr) => (
-            <div key={tr.id} className="track-header-row">
-              <div className="track-header-top">
-                <span className={`track-badge ${tr.kind}`}>{tr.name}</span>
-                <div style={{ display: 'flex', gap: 3 }}>
-                  {tr.kind !== 'audio' && (
-                    <button
-                      className={`mini-toggle ${tr.hidden ? 'on-mute' : ''}`}
-                      onClick={() => updateTrack(tr.id, { hidden: !tr.hidden })}
-                      title="Toggle track visibility"
-                    >
-                      {tr.hidden ? <EyeOff size={11} /> : <Eye size={11} />}
-                    </button>
+        <div className="track-headers" onWheel={handleTrackHeadersWheel}>
+          <div className="track-headers-ruler-spacer" />
+          <div className="track-headers-viewport">
+            <div
+              className="track-headers-list"
+              style={{ transform: `translateY(${-effectiveScrollTop}px)` }}
+            >
+              {tracks.map((tr) => (
+                <div key={tr.id} className="track-header-row">
+                  <div className="track-header-top">
+                    <span className={`track-badge ${tr.kind}`} title={tr.name}>{tr.name}</span>
+                    <div style={{ display: 'flex', gap: 3, flexShrink: 0 }}>
+                      {tr.kind !== 'audio' && (
+                        <button
+                          className={`mini-toggle ${tr.hidden ? 'on-mute' : ''}`}
+                          onClick={() => updateTrack(tr.id, { hidden: !tr.hidden })}
+                          title="Toggle track visibility"
+                        >
+                          {tr.hidden ? <EyeOff size={11} /> : <Eye size={11} />}
+                        </button>
+                      )}
+                      {tr.kind === 'audio' && (
+                        <button
+                          className={`mini-toggle ${tr.autoSilenceDrop ? 'on-solo' : ''}`}
+                          onClick={() => updateTrack(tr.id, { autoSilenceDrop: !tr.autoSilenceDrop })}
+                          title="Auto-Silence-Drop around impact SFX (Vine Boom / Bass Drop)"
+                        >
+                          D
+                        </button>
+                      )}
+                      <button
+                        className={`mini-toggle ${tr.muted ? 'on-mute' : ''}`}
+                        onClick={() => updateTrack(tr.id, { muted: !tr.muted })}
+                        title="Mute track audio"
+                      >
+                        M
+                      </button>
+                      <button
+                        className={`mini-toggle ${tr.solo ? 'on-solo' : ''}`}
+                        onClick={() => updateTrack(tr.id, { solo: !tr.solo })}
+                        title="Solo track audio"
+                      >
+                        S
+                      </button>
+                      <button
+                        className={`mini-toggle ${tr.locked ? 'on-lock' : ''}`}
+                        onClick={() => updateTrack(tr.id, { locked: !tr.locked })}
+                        title="Lock track"
+                      >
+                        {tr.locked ? <Lock size={10} /> : <Unlock size={10} />}
+                      </button>
+                    </div>
+                  </div>
+                  {tr.kind !== 'text' && (
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 5 }}>
+                      <input
+                        type="range"
+                        className="studio-range"
+                        min={0}
+                        max={2}
+                        step={0.05}
+                        value={tr.volume}
+                        onPointerDown={beginBatchEdit}
+                        onPointerUp={(e) => {
+                          endBatchEdit();
+                          e.currentTarget.blur();
+                        }}
+                        onChange={(e) => updateTrack(tr.id, { volume: Number(e.target.value) })}
+                        aria-label={`${tr.name} volume`}
+                      />
+                      <span className="mono" style={{ fontSize: 9.5, color: 'var(--text-muted)', width: 26, textAlign: 'right' }}>
+                        {Math.round(tr.volume * 100)}%
+                      </span>
+                    </div>
                   )}
-                  {tr.kind === 'audio' && (
-                    <button
-                      className={`mini-toggle ${tr.autoSilenceDrop ? 'on-solo' : ''}`}
-                      onClick={() => updateTrack(tr.id, { autoSilenceDrop: !tr.autoSilenceDrop })}
-                      title="Auto-Silence-Drop around impact SFX (Vine Boom / Bass Drop)"
-                    >
-                      D
-                    </button>
-                  )}
-                  <button
-                    className={`mini-toggle ${tr.muted ? 'on-mute' : ''}`}
-                    onClick={() => updateTrack(tr.id, { muted: !tr.muted })}
-                    title="Mute track audio"
-                  >
-                    M
-                  </button>
-                  <button
-                    className={`mini-toggle ${tr.solo ? 'on-solo' : ''}`}
-                    onClick={() => updateTrack(tr.id, { solo: !tr.solo })}
-                    title="Solo track audio"
-                  >
-                    S
-                  </button>
-                  <button
-                    className={`mini-toggle ${tr.locked ? 'on-lock' : ''}`}
-                    onClick={() => updateTrack(tr.id, { locked: !tr.locked })}
-                    title="Lock track"
-                  >
-                    {tr.locked ? <Lock size={10} /> : <Unlock size={10} />}
-                  </button>
                 </div>
-              </div>
-              {tr.kind !== 'text' && (
-                <div style={{ display: 'flex', alignItems: 'center', gap: 5 }}>
-                  <input
-                    type="range"
-                    className="studio-range"
-                    min={0}
-                    max={2}
-                    step={0.05}
-                    value={tr.volume}
-                    onPointerDown={beginBatchEdit}
-                    onPointerUp={(e) => {
-                      endBatchEdit();
-                      e.currentTarget.blur();
-                    }}
-                    onChange={(e) => updateTrack(tr.id, { volume: Number(e.target.value) })}
-                    aria-label={`${tr.name} volume`}
-                  />
-                  <span className="mono" style={{ fontSize: 9.5, color: 'var(--text-muted)', width: 26, textAlign: 'right' }}>
-                    {Math.round(tr.volume * 100)}%
-                  </span>
-                </div>
-              )}
+              ))}
             </div>
-          ))}
+          </div>
         </div>
 
         <div
@@ -1209,6 +1254,44 @@ export const TimelineCanvas: React.FC = () => {
             onContextMenu={handleCanvasContextMenu}
             onWheel={handleWheel}
           />
+          {maxScrollTop > 0 && visibleLanesHeight > 0 && (() => {
+            const thumbH = Math.max(24, (visibleLanesHeight / totalTracksHeight) * visibleLanesHeight);
+            const trackTravel = Math.max(1, visibleLanesHeight - thumbH);
+            const thumbTop = (effectiveScrollTop / maxScrollTop) * trackTravel;
+            return (
+              <div
+                className="timeline-vscroll-track"
+                onPointerDown={(e) => {
+                  if (e.target === e.currentTarget) {
+                    const rect = e.currentTarget.getBoundingClientRect();
+                    const clickY = e.clientY - rect.top - thumbH / 2;
+                    const ratio = Math.max(0, Math.min(1, clickY / trackTravel));
+                    setScrollTopPx(ratio * maxScrollTop);
+                  }
+                }}
+              >
+                <div
+                  className="timeline-vscroll-thumb"
+                  style={{ height: thumbH, transform: `translateY(${thumbTop}px)` }}
+                  onPointerDown={(e) => {
+                    e.stopPropagation();
+                    e.currentTarget.setPointerCapture(e.pointerId);
+                    vScrollDragRef.current = { startY: e.clientY, startScrollTop: effectiveScrollTop };
+                  }}
+                  onPointerMove={(e) => {
+                    const drag = vScrollDragRef.current;
+                    if (!drag) return;
+                    const dy = e.clientY - drag.startY;
+                    const next = drag.startScrollTop + (dy / trackTravel) * maxScrollTop;
+                    setScrollTopPx(Math.max(0, Math.min(maxScrollTop, next)));
+                  }}
+                  onPointerUp={() => {
+                    vScrollDragRef.current = null;
+                  }}
+                />
+              </div>
+            );
+          })()}
         </div>
       </div>
       <ContextMenu menu={ctxMenu} onClose={() => setCtxMenu(null)} />

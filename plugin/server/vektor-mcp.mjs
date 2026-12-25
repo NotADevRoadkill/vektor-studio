@@ -77,7 +77,30 @@ const VALID_EASINGS = new Set(['linear', 'easeInOut', 'easeOut', 'easeOutBack'])
 const VALID_SHAKE_MODES = new Set(['smooth', 'impact-burst']);
 const VALID_LUTS = new Set(['none', 'teal-orange', 'kodak-2383', 'fuji-eterna', 'noir', 'warm-vintage', 'dramatic-bw', 'deep-fry', 'red-rage', 'custom']);
 const VALID_TRANSITIONS = new Set(['cross-dissolve', 'dip-black', 'dip-white', 'flash-white', 'wipe-left', 'wipe-right', 'slide-left', 'zoom']);
+const VALID_EFFECT_TYPES = new Set(['impact-burst', 'punch-zoom', 'rgb-glitch', 'vhs-scanline', 'hard-blackout']);
+const VALID_AUDIO_MODES = new Set(['passthrough', 'encode', 'loudnorm']);
 const AV1_BLOCKED_IDS = new Set(['394', '395', '396', '397', '398', '399', '400', '401', '402', '571']);
+
+const ATOMIC_LABEL_PREFIXES = new Set([
+  'room', 'door', 'key', 'floor', 'level', 'unit', 'apt', 'suite', 'gate',
+  'cell', 'ward', 'hall', 'cam', 'camera', 'tape', 'log', 'file', 'rule',
+  'step', 'part', 'ep', 'episode', 'chapter', 'scene', 'day', 'night',
+  'shift', 'no', 'number', '#',
+]);
+const ATOMIC_TIME_UNIT_SUFFIXES = new Set([
+  'am', 'pm', 'wib', 'wita', 'wit', 'km/h', 'mph', 'fps', 'hz', 'db', 'ms',
+  'sec', 'min', 'hr', 'hrs', 'hour', 'hours', 'day', 'days', 'night', 'nights',
+  'percent',
+]);
+
+function isAtomicCaptionPair(prevWord, nextWord) {
+  const p = String(prevWord || '').replace(/[^a-zA-Z0-9:#]/g, '').toLowerCase();
+  const n = String(nextWord || '').replace(/[^a-zA-Z0-9:#/]/g, '').toLowerCase();
+  if (!p || !n) return false;
+  if (/^\d+(:\d{2})?$/.test(p) && ATOMIC_TIME_UNIT_SUFFIXES.has(n)) return true;
+  if (ATOMIC_LABEL_PREFIXES.has(p) && /^#?\d+[a-z]?$/.test(n)) return true;
+  return false;
+}
 
 function findFirstExisting(candidates) {
   for (const p of candidates) {
@@ -458,40 +481,49 @@ function isIdEmphasis(word) {
 function groupWordsIntoCues(words, maxWords = 4, maxChars = 26) {
   const cues = [];
   let buf = [];
+  const flush = (items) => {
+    if (!items.length) return;
+    cues.push({
+      id: `cap_${cues.length + 1}`,
+      startSec: Math.round(items[0].startSec * 1000) / 1000,
+      endSec: Math.round(Math.max(items[items.length - 1].endSec, items[0].startSec + 0.14) * 1000) / 1000,
+      text: items.map((x) => x.word).join(' '),
+      words: items,
+    });
+  };
   for (const w of words) {
     const txt = String(w.word || '').trim();
     if (!txt) continue;
+    const item = {
+      word: txt,
+      startSec: Math.round(Number(w.startSec) * 1000) / 1000,
+      endSec: Math.round(Math.max(Number(w.endSec), Number(w.startSec) + 0.05) * 1000) / 1000,
+      emphasis: Boolean(w.emphasis ?? isIdEmphasis(txt)),
+    };
     if (buf.length > 0) {
-      const gap = w.startSec - buf[buf.length - 1].endSec;
+      const prev = buf[buf.length - 1];
+      const gap = item.startSec - prev.endSec;
       const joinedLen = buf.reduce((s, x) => s + x.word.length + 1, 0) + txt.length;
-      const endsPunct = /[.!?]$/.test(buf[buf.length - 1].word);
-      if (buf.length >= maxWords || joinedLen > maxChars || gap > 0.48 || endsPunct) {
-        cues.push({
-          id: `cap_${cues.length + 1}`,
-          startSec: Math.round(buf[0].startSec * 1000) / 1000,
-          endSec: Math.round(Math.max(buf[buf.length - 1].endSec, buf[0].startSec + 0.14) * 1000) / 1000,
-          text: buf.map((x) => x.word).join(' '),
-          words: buf,
-        });
-        buf = [];
+      const endsPunct = /[.!?]$/.test(prev.word);
+      const atomic = isAtomicCaptionPair(prev.word, txt);
+      const shouldBreak = buf.length >= maxWords || joinedLen > maxChars || gap > 0.48 || endsPunct;
+      if (shouldBreak) {
+        if (atomic && !endsPunct && gap <= 0.48) {
+          if (buf.length > 1) {
+            const carry = buf.pop();
+            flush(buf);
+            buf = [carry];
+          }
+          // If buf.length === 1, keep pair together in same cue instead of splitting!
+        } else {
+          flush(buf);
+          buf = [];
+        }
       }
     }
-    buf.push({
-      word: txt,
-      startSec: Math.round(w.startSec * 1000) / 1000,
-      endSec: Math.round(Math.max(w.endSec, w.startSec + 0.05) * 1000) / 1000,
-      emphasis: Boolean(w.emphasis ?? isIdEmphasis(txt)),
-    });
+    buf.push(item);
   }
-  if (buf.length > 0) {
-    cues.push({
-      id: `cap_${cues.length + 1}`,
-      startSec: Math.round(buf[0].startSec * 1000) / 1000,
-      endSec: Math.round(Math.max(buf[buf.length - 1].endSec, buf[0].startSec + 0.14) * 1000) / 1000,
-      text: buf.map((x) => x.word).join(' '),
-      words: buf,
-    });
-  }
+  flush(buf);
   return cues;
 }
 
@@ -1080,7 +1112,148 @@ function applyMagneticV1(clips) {
   });
 }
 
-function normalizeClipObject(raw, mediaList, warnings) {
+function requireFiniteNumber(val, fieldName, fallback = undefined) {
+  if (val === undefined || val === null || val === '') {
+    if (fallback !== undefined) return fallback;
+    throw new Error(`Validation error: missing required numeric field "${fieldName}"`);
+  }
+  const n = Number(val);
+  if (!Number.isFinite(n)) {
+    throw new Error(`Validation error: "${fieldName}" must be a finite number (got ${JSON.stringify(val)})`);
+  }
+  return n;
+}
+
+function parseKeyframeItem(k, ctxLabel) {
+  if (!k || typeof k !== 'object') {
+    throw new Error(`Validation error: ${ctxLabel} must be an object`);
+  }
+  const rawTime = k.timeOffsetSec !== undefined ? k.timeOffsetSec : k.timeSec;
+  if (rawTime === undefined || rawTime === null) {
+    throw new Error(`Validation error: ${ctxLabel} missing required "timeOffsetSec" (or "timeSec")`);
+  }
+  const timeOffsetSec = requireFiniteNumber(rawTime, `${ctxLabel}.timeOffsetSec`);
+  if (timeOffsetSec < 0) {
+    throw new Error(`Validation error: ${ctxLabel}.timeOffsetSec must be >= 0 (got ${timeOffsetSec})`);
+  }
+  const value = requireFiniteNumber(k.value, `${ctxLabel}.value`);
+  const easing = VALID_EASINGS.has(k.easing) ? k.easing : 'easeInOut';
+  return { id: k.id || uid('kf'), timeOffsetSec, value, easing };
+}
+
+function normalizeEffectConfig(rawFx, ctxLabel, warnings) {
+  if (!rawFx || typeof rawFx !== 'object') {
+    throw new Error(`Validation error: ${ctxLabel} requires an effect object`);
+  }
+  const type = String(rawFx.type || rawFx.kind || '').trim();
+  if (!VALID_EFFECT_TYPES.has(type)) {
+    throw new Error(
+      `Validation error: ${ctxLabel} unknown effect type "${type}". Valid types: ${[...VALID_EFFECT_TYPES].join(', ')}`
+    );
+  }
+  const intensity = requireFiniteNumber(rawFx.intensity, `${ctxLabel}.intensity`, 0.35);
+  const punchScale = requireFiniteNumber(rawFx.punchScale, `${ctxLabel}.punchScale`, 1.06);
+  const easing = VALID_EASINGS.has(rawFx.easing) ? rawFx.easing : 'easeOutBack';
+  if (rawFx.easing && !VALID_EASINGS.has(rawFx.easing)) {
+    warnings.push(`${ctxLabel}: unknown easing "${rawFx.easing}", defaulting to "easeOutBack".`);
+  }
+  return {
+    type,
+    intensity: Math.max(0, Math.min(1, intensity)),
+    punchScale: Math.max(1, Math.min(2, punchScale)),
+    easing,
+    targetTrackId: rawFx.targetTrackId ?? null,
+    scope: rawFx.scope === 'master' ? 'master' : 'v1',
+  };
+}
+
+async function loadTimingsFile(timingsJsonPath, defaultFps = 30) {
+  const abs = resolveProjectPath(timingsJsonPath);
+  if (!fs.existsSync(abs)) {
+    throw new Error(`timingsJsonPath not found: ${abs}`);
+  }
+  const parsed = JSON.parse(await fsp.readFile(abs, 'utf8'));
+  const fps = Number(parsed.fps || defaultFps || 30);
+
+  // Extract normalized words list from any common schema
+  const rawWords = [];
+  if (Array.isArray(parsed)) {
+    rawWords.push(...parsed);
+  } else if (Array.isArray(parsed.words)) {
+    rawWords.push(...parsed.words);
+  } else if (Array.isArray(parsed.cues)) {
+    for (const c of parsed.cues) {
+      if (Array.isArray(c.words)) rawWords.push(...c.words);
+    }
+  } else if (Array.isArray(parsed.segments)) {
+    for (const s of parsed.segments) {
+      if (Array.isArray(s.words)) rawWords.push(...s.words);
+    }
+  }
+  const words = rawWords
+    .map((w) => {
+      const text = String(w.word ?? w.text ?? '').trim();
+      const s = Number(w.startSec ?? w.start_sec ?? w.start ?? w.tStart ?? NaN);
+      const e = Number(w.endSec ?? w.end_sec ?? w.end ?? w.tEnd ?? s + 0.05);
+      if (!text || !Number.isFinite(s)) return null;
+      return { word: text, startSec: s, endSec: Number.isFinite(e) ? e : s + 0.05 };
+    })
+    .filter(Boolean);
+
+  // Extract scene boundaries (startFrame / startSec)
+  const rawScenes = Array.isArray(parsed.scenes)
+    ? parsed.scenes
+    : Array.isArray(parsed.cuts)
+      ? parsed.cuts
+      : [];
+  const scenes = rawScenes
+    .map((sc, idx) => {
+      if (typeof sc === 'number') {
+        return {
+          sceneIndex: idx,
+          label: `scene_${idx}`,
+          expectedFrame: Math.round(sc * fps),
+          expectedSec: sc,
+        };
+      }
+      const explicitFrame = sc.startFrame ?? sc.start_frame ?? sc.frame;
+      const explicitSec = sc.startSec ?? sc.start_sec ?? sc.start ?? sc.timeSec ?? sc.t;
+      const expectedFrame = Number.isFinite(Number(explicitFrame))
+        ? Math.round(Number(explicitFrame))
+        : Number.isFinite(Number(explicitSec))
+          ? Math.round(Number(explicitSec) * fps)
+          : null;
+      if (expectedFrame === null) return null;
+      return {
+        sceneIndex: idx,
+        label: String(sc.label || sc.name || sc.id || `scene_${idx}`),
+        expectedFrame,
+        expectedSec: Math.round((expectedFrame / fps) * 10000) / 10000,
+      };
+    })
+    .filter(Boolean);
+
+  return { abs, fps, words, scenes };
+}
+
+function resolveWordTimestamp(timings, onWord, occurrence = 0, afterSec = 0) {
+  if (!timings || !Array.isArray(timings.words)) {
+    throw new Error(`onWord "${onWord}" requested, but timingsJsonPath was not provided`);
+  }
+  const needle = String(onWord || '').replace(/[^a-zA-Z0-9]/g, '').toLowerCase();
+  if (!needle) throw new Error('Validation error: onWord must be a non-empty string');
+  const matches = timings.words.filter((w) => {
+    const clean = w.word.replace(/[^a-zA-Z0-9]/g, '').toLowerCase();
+    return clean === needle && w.startSec >= afterSec - 1e-4;
+  });
+  const pick = matches[Math.max(0, Number(occurrence || 0))];
+  if (!pick) {
+    throw new Error(`Word "${onWord}" (occurrence=${occurrence}) not found in ${timings.abs}`);
+  }
+  return pick;
+}
+
+function normalizeClipObject(raw, mediaList, warnings, timings = null, seqFps = 30) {
   const kind = raw.kind || 'video';
   let mediaId = raw.mediaId ?? null;
   let resolvedAsset = mediaId ? mediaList.find((m) => m.id === mediaId) : null;
@@ -1096,28 +1269,46 @@ function normalizeClipObject(raw, mediaList, warnings) {
     if (resolvedAsset) mediaId = resolvedAsset.id;
   }
 
+  const clipLabel = raw.id || raw.name || kind;
   if (['video', 'audio', 'image'].includes(kind) && !resolvedAsset) {
-    throw new Error(`Clip "${raw.id || raw.name || kind}" references missing media (${raw.mediaId || raw.mediaName || raw.mediaPath})`);
+    throw new Error(`Clip "${clipLabel}" references missing media (${raw.mediaId || raw.mediaName || raw.mediaPath})`);
   }
 
-  const startSec = Math.max(0, Number(raw.startSec ?? 0));
-  const speed = Math.max(0.25, Math.min(4.0, Number(raw.speed ?? 1)));
-  const sourceInSec = Math.max(0, Number(raw.sourceInSec ?? 0));
-  const sourceDurationSec = resolvedAsset ? Math.max(0.25, resolvedAsset.durationSec) : Number(raw.sourceDurationSec ?? 600);
-  const durationSec = Math.max(0.05, Number(raw.durationSec ?? (resolvedAsset ? resolvedAsset.durationSec : 3.0)));
+  let rawStartSec = raw.startSec;
+  if (raw.onWord) {
+    const matched = resolveWordTimestamp(timings, raw.onWord, raw.wordOccurrence ?? 0, Number(raw.wordMatchAfterSec ?? 0));
+    const offset = requireFiniteNumber(raw.offsetSec, `clip "${clipLabel}".offsetSec`, 0);
+    const snapped = Math.round(Math.max(0, matched.startSec + offset) * seqFps) / seqFps;
+    rawStartSec = snapped;
+  }
+
+  const startSec = Math.max(0, requireFiniteNumber(rawStartSec, `clip "${clipLabel}".startSec`, 0));
+  const speed = Math.max(0.25, Math.min(4.0, requireFiniteNumber(raw.speed, `clip "${clipLabel}".speed`, 1)));
+  const sourceInSec = Math.max(0, requireFiniteNumber(raw.sourceInSec, `clip "${clipLabel}".sourceInSec`, 0));
+  const sourceDurationSec = resolvedAsset
+    ? Math.max(0.05, resolvedAsset.durationSec)
+    : requireFiniteNumber(raw.sourceDurationSec, `clip "${clipLabel}".sourceDurationSec`, 600);
+  const durationSec = Math.max(
+    1 / Math.max(1, seqFps),
+    requireFiniteNumber(
+      raw.durationSec,
+      `clip "${clipLabel}".durationSec`,
+      resolvedAsset ? resolvedAsset.durationSec : kind === 'effect' ? 0.25 : 3.0
+    )
+  );
 
   if (resolvedAsset && ['video', 'audio'].includes(kind) && sourceInSec + durationSec * speed > resolvedAsset.durationSec + 0.15) {
-    warnings.push(`Clip "${raw.id || raw.name}" exceeds source media duration (${(sourceInSec + durationSec * speed).toFixed(2)}s > ${resolvedAsset.durationSec.toFixed(2)}s).`);
+    warnings.push(`Clip "${clipLabel}" exceeds source media duration (${(sourceInSec + durationSec * speed).toFixed(2)}s > ${resolvedAsset.durationSec.toFixed(2)}s).`);
   }
 
   const tr = { ...defaultTransform(), ...(raw.transform || {}) };
   if (tr.shakeMode && !VALID_SHAKE_MODES.has(tr.shakeMode)) {
-    warnings.push(`Clip "${raw.id || raw.name}" unknown shakeMode "${tr.shakeMode}", defaulting to "smooth".`);
+    warnings.push(`Clip "${clipLabel}" unknown shakeMode "${tr.shakeMode}", defaulting to "smooth".`);
     tr.shakeMode = 'smooth';
   }
   const color = { ...defaultColorGrade(), ...(raw.color || {}) };
   if (color.lutId && !VALID_LUTS.has(color.lutId)) {
-    warnings.push(`Clip "${raw.id || raw.name}" unknown lutId "${color.lutId}", defaulting to "none".`);
+    warnings.push(`Clip "${clipLabel}" unknown lutId "${color.lutId}", defaulting to "none".`);
     color.lutId = 'none';
   }
 
@@ -1125,37 +1316,57 @@ function normalizeClipObject(raw, mediaList, warnings) {
   for (const [prop, list] of Object.entries(raw.keyframes || {})) {
     if (!Array.isArray(list) || list.length === 0) continue;
     keyframes[prop] = list
-      .map((k) => {
-        const easing = VALID_EASINGS.has(k.easing) ? k.easing : 'easeInOut';
-        return { id: k.id || uid('kf'), timeOffsetSec: Number(k.timeOffsetSec), value: Number(k.value), easing };
-      })
+      .map((k, ki) => parseKeyframeItem(k, `clip "${clipLabel}".keyframes.${prop}[${ki}]`))
       .sort((a, b) => a.timeOffsetSec - b.timeOffsetSec);
   }
 
   const validateTrans = (t) => {
     if (!t || !t.kind) return null;
     if (!VALID_TRANSITIONS.has(t.kind)) {
-      warnings.push(`Clip "${raw.id || raw.name}" unknown transition "${t.kind}", ignored.`);
+      warnings.push(`Clip "${clipLabel}" unknown transition "${t.kind}", ignored.`);
       return null;
     }
-    return { kind: t.kind, durationSec: Math.max(0.05, Number(t.durationSec ?? 0.35)) };
+    return { kind: t.kind, durationSec: Math.max(0.05, requireFiniteNumber(t.durationSec, `clip "${clipLabel}".transition.durationSec`, 0.35)) };
   };
 
+  const effect =
+    kind === 'effect' || raw.effect
+      ? normalizeEffectConfig(raw.effect, `clip "${clipLabel}".effect`, warnings)
+      : null;
+
+  const effects = Array.isArray(raw.effects)
+    ? raw.effects.map((ef, ei) => {
+        const effCfg = normalizeEffectConfig(ef, `clip "${clipLabel}".effects[${ei}]`, warnings);
+        let effStart = ef.startSec !== undefined ? ef.startSec : ef.startOffsetSec;
+        if (ef.onWord) {
+          const matched = resolveWordTimestamp(timings, ef.onWord, ef.wordOccurrence ?? 0, Number(ef.wordMatchAfterSec ?? 0));
+          const off = requireFiniteNumber(ef.offsetSec, `clip "${clipLabel}".effects[${ei}].offsetSec`, 0);
+          effStart = Math.max(0, Math.round((matched.startSec + off - startSec) * seqFps) / seqFps);
+        }
+        return {
+          id: ef.id || uid('fx'),
+          startSec: Math.max(0, requireFiniteNumber(effStart, `clip "${clipLabel}".effects[${ei}].startSec`, 0)),
+          durationSec: Math.max(1 / Math.max(1, seqFps), requireFiniteNumber(ef.durationSec, `clip "${clipLabel}".effects[${ei}].durationSec`, 0.25)),
+          ...effCfg,
+        };
+      })
+    : [];
+
   return {
-    id: raw.id || uid(kind === 'graphic' ? 'gfx' : kind === 'text' ? 'txt' : 'clip'),
-    trackId: raw.trackId || (kind === 'audio' ? 'a1' : kind === 'text' ? 't1' : kind === 'graphic' ? 'v3' : 'v1'),
+    id: raw.id || uid(kind === 'graphic' ? 'gfx' : kind === 'text' ? 'txt' : kind === 'effect' ? 'fx' : 'clip'),
+    trackId: raw.trackId || (kind === 'audio' ? 'a1' : kind === 'text' ? 't1' : kind === 'graphic' ? 'v3' : kind === 'effect' ? 'FX1' : 'v1'),
     mediaId,
     kind,
-    name: raw.name || (resolvedAsset ? resolvedAsset.name : kind === 'graphic' ? (raw.graphic?.template || 'Graphic') : 'Clip'),
+    name: raw.name || (resolvedAsset ? resolvedAsset.name : kind === 'graphic' ? (raw.graphic?.template || 'Graphic') : kind === 'effect' ? (effect?.type || 'Effect') : 'Clip'),
     startSec,
     durationSec,
     sourceInSec,
     sourceDurationSec,
     speed,
-    volume: raw.volume !== undefined ? Number(raw.volume) : 1,
-    muted: raw.muted !== undefined ? Boolean(raw.muted) : ['text', 'adjustment', 'graphic'].includes(kind),
-    fadeInSec: Math.max(0, Number(raw.fadeInSec ?? 0)),
-    fadeOutSec: Math.max(0, Number(raw.fadeOutSec ?? 0)),
+    volume: requireFiniteNumber(raw.volume, `clip "${clipLabel}".volume`, 1),
+    muted: raw.muted !== undefined ? Boolean(raw.muted) : ['text', 'adjustment', 'graphic', 'effect'].includes(kind),
+    fadeInSec: Math.max(0, requireFiniteNumber(raw.fadeInSec, `clip "${clipLabel}".fadeInSec`, 0)),
+    fadeOutSec: Math.max(0, requireFiniteNumber(raw.fadeOutSec, `clip "${clipLabel}".fadeOutSec`, 0)),
     linkedToClipId: raw.linkedToClipId ?? null,
     transform: tr,
     color,
@@ -1167,6 +1378,573 @@ function normalizeClipObject(raw, mediaList, warnings) {
     transitionOut: validateTrans(raw.transitionOut),
     text: raw.text ? { ...buildTextPreset('title'), ...raw.text } : null,
     graphic: raw.graphic || null,
+    effect,
+    effects,
+  };
+}
+
+function parseEbur128Summary(stderr) {
+  let integratedLufs = null;
+  let lra = null;
+  let truePeakDbtp = null;
+  const summaryIdx = stderr.lastIndexOf('Summary:');
+  const block = summaryIdx >= 0 ? stderr.slice(summaryIdx) : stderr;
+  const iMatch = block.match(/I:\s*(-?[0-9.]+)\s*LUFS/);
+  if (iMatch) integratedLufs = Math.round(parseFloat(iMatch[1]) * 100) / 100;
+  const lraMatch = block.match(/LRA:\s*(-?[0-9.]+)\s*LU/);
+  if (lraMatch) lra = Math.round(parseFloat(lraMatch[1]) * 100) / 100;
+  const tpMatch = block.match(/Peak:\s*(-?[0-9.]+)\s*dBFS/);
+  if (tpMatch) truePeakDbtp = Math.round(parseFloat(tpMatch[1]) * 100) / 100;
+  return { integratedLufs, lra, truePeakDbtp };
+}
+
+function parseRationalFps(raw) {
+  if (!raw) return 0;
+  const parts = String(raw).split('/');
+  if (parts.length === 2) {
+    const n = Number(parts[0]);
+    const d = Number(parts[1]);
+    if (n > 0 && d > 0) return Math.round((n / d) * 1000) / 1000;
+  }
+  const v = Number(raw);
+  return Number.isFinite(v) && v > 0 ? Math.round(v * 1000) / 1000 : 0;
+}
+
+/**
+ * Fast post-mux broadcast probe for `vektor_render_project` (bytes, durationSec, nbFrames, colorSpace, lufs, truePeakDbtp).
+ */
+async function probeRenderedOutput(bins, outPath) {
+  if (!fs.existsSync(outPath) || !bins.ffprobe) return null;
+  const bytes = fs.statSync(outPath).size;
+  const probeP = execFileAsync(
+    bins.ffprobe,
+    ['-v', 'quiet', '-print_format', 'json', '-show_format', '-show_streams', outPath],
+    { windowsHide: true, maxBuffer: 8 * 1024 * 1024 }
+  );
+  const ebuP = bins.ffmpeg
+    ? execFileAsync(
+        bins.ffmpeg,
+        ['-hide_banner', '-nostdin', '-i', outPath, '-vn', '-af', 'ebur128=peak=true', '-f', 'null', '-'],
+        { windowsHide: true, maxBuffer: 8 * 1024 * 1024 }
+      ).catch(() => ({ stderr: '' }))
+    : Promise.resolve({ stderr: '' });
+
+  const [{ stdout }, ebuRes] = await Promise.all([probeP, ebuP]);
+  const parsed = JSON.parse(stdout);
+  const streams = parsed.streams || [];
+  const vs = streams.find((s) => s.codec_type === 'video' && !(s.disposition && s.disposition.attached_pic === 1)) || null;
+  const as = streams.find((s) => s.codec_type === 'audio') || null;
+  const fmt = parsed.format || {};
+  const ebu = as ? parseEbur128Summary(ebuRes.stderr || '') : { integratedLufs: null, lra: null, truePeakDbtp: null };
+
+  const durationSec = Math.round((Number(vs?.duration || fmt.duration || 0)) * 10000) / 10000;
+  const nbFrames = vs && vs.nb_frames ? Number(vs.nb_frames) : null;
+  return {
+    bytes,
+    durationSec,
+    nbFrames,
+    codec: vs?.codec_name || null,
+    profile: vs?.profile || null,
+    level: vs?.level !== undefined ? Number(vs.level) : null,
+    pixFmt: vs?.pix_fmt || null,
+    colorRange: vs?.color_range || null,
+    colorSpace: vs?.color_space || null,
+    colorPrimaries: vs?.color_primaries || null,
+    colorTransfer: vs?.color_transfer || null,
+    lufs: ebu.integratedLufs,
+    truePeakDbtp: ebu.truePeakDbtp,
+  };
+}
+
+/**
+ * Phase 3.1: `vektor_preflight_qc` — Streaming (<150 MB RAM, ~3-6s) deterministic broadcast & sync gate.
+ */
+async function runPreflightQc(bins, opts) {
+  const t0 = Date.now();
+  if (!bins.ffmpeg || !bins.ffprobe) throw new Error('ffmpeg.exe / ffprobe.exe not found');
+  const abs = resolveProjectPath(opts.mediaPath);
+  if (!fs.existsSync(abs)) throw new Error(`Media file not found: ${abs}`);
+
+  const targetLufs = opts.targetLufs !== undefined ? Number(opts.targetLufs) : -14.0;
+  const lufsTol = opts.lufsTolerance !== undefined ? Number(opts.lufsTolerance) : 1.0;
+  const maxTruePeakDbtp = opts.maxTruePeakDbtp !== undefined ? Number(opts.maxTruePeakDbtp) : -1.0;
+  const whiteClipThreshold = Math.max(1, Math.min(255, Number(opts.whiteClipThreshold ?? 245)));
+  const maxWhiteClipPctLimit = opts.maxWhiteClipPct !== undefined ? Number(opts.maxWhiteClipPct) : 15.0;
+
+  // Pass A: ffprobe metadata (~50ms)
+  const probeTask = execFileAsync(
+    bins.ffprobe,
+    ['-v', 'quiet', '-print_format', 'json', '-show_format', '-show_streams', abs],
+    { windowsHide: true, maxBuffer: 8 * 1024 * 1024 }
+  ).then(({ stdout }) => JSON.parse(stdout));
+
+  // Pass B: Streaming audio analysis (ebur128 + silencedetect + f32le PCM streaming stats)
+  const audioTask = new Promise((resolve) => {
+    const child = spawn(
+      bins.ffmpeg,
+      [
+        '-hide_banner', '-nostdin', '-i', abs, '-vn',
+        '-af', 'ebur128=peak=true,silencedetect=n=-45dB:d=0.20',
+        '-ac', '2', '-ar', '48000', '-f', 'f32le', 'pipe:1',
+      ],
+      { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] }
+    );
+    let stderr = '';
+    let clippedSamples = 0;
+    let sumL2 = 0;
+    let sumR2 = 0;
+    let sumLR = 0;
+    let totalFrames = 0;
+    const edgeSamples = 240; // 5ms @ 48 kHz
+    let startMaxSample = 0;
+    const eofRing = new Float32Array(edgeSamples);
+    let eofRingPos = 0;
+    let eofRingCount = 0;
+    let leftover = Buffer.alloc(0);
+
+    child.stdout.on('data', (chunk) => {
+      const buf = leftover.length > 0 ? Buffer.concat([leftover, chunk]) : chunk;
+      const frameBytes = 8; // 2 channels * 4 bytes f32le
+      const usable = Math.floor(buf.length / frameBytes) * frameBytes;
+      leftover = usable < buf.length ? Buffer.from(buf.subarray(usable)) : Buffer.alloc(0);
+      for (let off = 0; off < usable; off += 8) {
+        const l = buf.readFloatLE(off);
+        const r = buf.readFloatLE(off + 4);
+        const al = Math.abs(l);
+        const ar = Math.abs(r);
+        if (al >= 0.9999) clippedSamples++;
+        if (ar >= 0.9999) clippedSamples++;
+        sumL2 += l * l;
+        sumR2 += r * r;
+        sumLR += l * r;
+        const m = al > ar ? al : ar;
+        if (totalFrames < edgeSamples && m > startMaxSample) startMaxSample = m;
+        eofRing[eofRingPos] = m;
+        eofRingPos = (eofRingPos + 1) % edgeSamples;
+        if (eofRingCount < edgeSamples) eofRingCount++;
+        totalFrames++;
+      }
+    });
+    child.stderr.on('data', (d) => {
+      if (stderr.length < 256 * 1024) stderr += d.toString();
+    });
+    child.on('error', () => resolve(null));
+    child.on('close', (code) => {
+      if (code !== 0 && totalFrames === 0) {
+        resolve(null);
+        return;
+      }
+      const ebu = parseEbur128Summary(stderr);
+      const silenceGaps = [];
+      let curStart = null;
+      for (const line of stderr.split(/\r?\n/)) {
+        const sm = line.match(/silence_start:\s*(-?[0-9.]+)/);
+        if (sm) curStart = Math.max(0, parseFloat(sm[1]));
+        const em = line.match(/silence_end:\s*([0-9.]+)\s*\|\s*silence_duration:\s*([0-9.]+)/);
+        if (em && curStart !== null) {
+          silenceGaps.push({
+            startSec: Math.round(curStart * 1000) / 1000,
+            endSec: Math.round(parseFloat(em[1]) * 1000) / 1000,
+            durationSec: Math.round(parseFloat(em[2]) * 1000) / 1000,
+          });
+          curStart = null;
+        }
+      }
+      let eofMaxSample = 0;
+      for (let i = 0; i < eofRingCount; i++) {
+        if (eofRing[i] > eofMaxSample) eofMaxSample = eofRing[i];
+      }
+      const stereoDiffDb =
+        sumL2 > 1e-12 && sumR2 > 1e-12
+          ? Math.round(10 * Math.log10(sumL2 / sumR2) * 100) / 100
+          : 0;
+      const stereoCorr =
+        sumL2 > 1e-12 && sumR2 > 1e-12
+          ? Math.round((sumLR / Math.sqrt(sumL2 * sumR2)) * 10000) / 10000
+          : 1;
+
+      resolve({
+        ...ebu,
+        clippedSamples,
+        stereoDiffDb,
+        stereoCorr,
+        silenceGaps,
+        startMaxSample: Math.round(startMaxSample * 100000) / 100000,
+        eofMaxSample: Math.round(eofMaxSample * 100000) / 100000,
+      });
+    });
+  });
+
+  // Pass C: Streaming 180x320 gray luma decode (~115 KB RAM!) for white clip, blackout tail, hook MAD, cut sync
+  const sw = 180;
+  const sh = 320;
+  const frameSize = sw * sh;
+  const videoTask = new Promise((resolve, reject) => {
+    const child = spawn(
+      bins.ffmpeg,
+      [
+        '-hide_banner', '-loglevel', 'error', '-nostdin', '-i', abs, '-an',
+        '-vf', `scale=${sw}:${sh}:flags=fast_bilinear,format=gray`,
+        '-f', 'rawvideo', 'pipe:1',
+      ],
+      { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] }
+    );
+    let errText = '';
+    const curFrame = Buffer.allocUnsafe(frameSize);
+    const prevFrame = Buffer.allocUnsafe(frameSize);
+    let filled = 0;
+    let frameCount = 0;
+    let maxWhiteClipPct = 0;
+    const meanLumaHistory = [];
+    const madHistory = [];
+
+    const processFrame = () => {
+      let sumY = 0;
+      let whiteCount = 0;
+      let sumDiff = 0;
+      const hasPrev = frameCount > 0;
+      for (let i = 0; i < frameSize; i++) {
+        const v = curFrame[i];
+        sumY += v;
+        if (v >= whiteClipThreshold) whiteCount++;
+        if (hasPrev) {
+          const d = v - prevFrame[i];
+          sumDiff += d < 0 ? -d : d;
+        }
+      }
+      const meanLuma = sumY / frameSize;
+      const whitePct = (whiteCount / frameSize) * 100;
+      if (whitePct > maxWhiteClipPct) maxWhiteClipPct = whitePct;
+      meanLumaHistory.push(meanLuma);
+      madHistory.push(hasPrev ? sumDiff / frameSize : 0);
+      curFrame.copy(prevFrame);
+      frameCount++;
+    };
+
+    child.stdout.on('data', (chunk) => {
+      let off = 0;
+      while (off < chunk.length) {
+        const take = Math.min(frameSize - filled, chunk.length - off);
+        chunk.copy(curFrame, filled, off, off + take);
+        filled += take;
+        off += take;
+        if (filled === frameSize) {
+          processFrame();
+          filled = 0;
+        }
+      }
+    });
+    child.stderr.on('data', (d) => {
+      if (errText.length < 2048) errText += d.toString();
+    });
+    child.on('error', reject);
+    child.on('close', (code) => {
+      if (code !== 0 && frameCount === 0) {
+        reject(new Error(`Video QC decode failed (${code}): ${errText.trim()}`));
+        return;
+      }
+      let blackoutTailFrames = 0;
+      for (let i = meanLumaHistory.length - 1; i >= 0; i--) {
+        if (meanLumaHistory[i] <= 18.0) blackoutTailFrames++;
+        else break;
+      }
+      resolve({
+        decodedFrames: frameCount,
+        maxWhiteClipPct: Math.round(maxWhiteClipPct * 100) / 100,
+        blackoutTailFrames,
+        madHistory,
+      });
+    });
+  });
+
+  const [probeData, audioStats, vidStats] = await Promise.all([probeTask, audioTask, videoTask]);
+  const streams = probeData.streams || [];
+  const fmt = probeData.format || {};
+  const vs = streams.find((s) => s.codec_type === 'video' && !(s.disposition && s.disposition.attached_pic === 1)) || null;
+  const as = streams.find((s) => s.codec_type === 'audio') || null;
+  if (!vs) throw new Error(`No video stream found in ${abs}`);
+
+  const fps = parseRationalFps(vs.r_frame_rate || vs.avg_frame_rate) || 30;
+  const nbFrames = vidStats.decodedFrames || (vs.nb_frames ? Number(vs.nb_frames) : 0);
+  const durationSec = Math.round(Number(vs.duration || fmt.duration || nbFrames / fps) * 10000) / 10000;
+  const pixFmt = vs.pix_fmt || null;
+  const colorRange = vs.color_range || null;
+  const colorSpace = vs.color_space || null;
+  const colorPrimaries = vs.color_primaries || null;
+  const colorTransfer = vs.color_transfer || null;
+  const bt709Valid =
+    pixFmt === 'yuv420p' &&
+    colorRange === 'tv' &&
+    colorSpace === 'bt709' &&
+    colorPrimaries === 'bt709' &&
+    colorTransfer === 'bt709';
+
+  const video = {
+    codec: vs.codec_name || null,
+    profile: vs.profile || null,
+    level: vs.level !== undefined ? Number(vs.level) : null,
+    width: Number(vs.width || 0),
+    height: Number(vs.height || 0),
+    fps,
+    nbFrames,
+    durationSec,
+    pixFmt,
+    colorRange,
+    colorSpace,
+    colorPrimaries,
+    colorTransfer,
+    bt709Valid,
+  };
+
+  const audio = as
+    ? {
+        codec: as.codec_name || null,
+        sampleRate: Number(as.sample_rate || 0),
+        channels: Number(as.channels || 0),
+        bitrateBps: Number(as.bit_rate || 0),
+        integratedLufs: audioStats?.integratedLufs ?? null,
+        truePeakDbtp: audioStats?.truePeakDbtp ?? null,
+        lra: audioStats?.lra ?? null,
+        clippedSamples: audioStats?.clippedSamples ?? 0,
+        stereoDiffDb: audioStats?.stereoDiffDb ?? 0,
+        stereoCorr: audioStats?.stereoCorr ?? 1,
+        silenceGaps: audioStats?.silenceGaps ?? [],
+        startMaxSample: audioStats?.startMaxSample ?? 0,
+        eofMaxSample: audioStats?.eofMaxSample ?? 0,
+      }
+    : null;
+
+  const hookEndFrame = Math.min(vidStats.madHistory.length, Math.max(2, Math.round(3.0 * fps)));
+  let hookSum = 0;
+  let hookPeak = 0;
+  let hookN = 0;
+  for (let f = 1; f < hookEndFrame; f++) {
+    const m = vidStats.madHistory[f];
+    hookSum += m;
+    if (m > hookPeak) hookPeak = m;
+    hookN++;
+  }
+  const visual = {
+    maxWhiteClipPct: vidStats.maxWhiteClipPct,
+    blackoutTailFrames: vidStats.blackoutTailFrames,
+    hookMotionMadMean: hookN > 0 ? Math.round((hookSum / hookN) * 100) / 100 : 0,
+    hookMotionMadPeak: Math.round(hookPeak * 100) / 100,
+  };
+
+  let sync = null;
+  if (opts.timingsJsonPath) {
+    const timings = await loadTimingsFile(opts.timingsJsonPath, fps);
+    const sceneResults = [];
+    let maxAbsDriftFrames = 0;
+    const searchRadius = 15;
+    for (const sc of timings.scenes) {
+      if (sc.expectedFrame <= 0 || sc.expectedFrame >= vidStats.madHistory.length) continue;
+      const lo = Math.max(1, sc.expectedFrame - searchRadius);
+      const hi = Math.min(vidStats.madHistory.length - 1, sc.expectedFrame + searchRadius);
+      let bestF = sc.expectedFrame;
+      let bestMad = -1;
+      for (let f = lo; f <= hi; f++) {
+        if (vidStats.madHistory[f] > bestMad) {
+          bestMad = vidStats.madHistory[f];
+          bestF = f;
+        }
+      }
+      const deltaFrames = bestF - sc.expectedFrame;
+      const deltaMs = Math.round((deltaFrames / fps) * 10000) / 10;
+      if (Math.abs(deltaFrames) > maxAbsDriftFrames) {
+        maxAbsDriftFrames = Math.abs(deltaFrames);
+      }
+      sceneResults.push({
+        sceneIndex: sc.sceneIndex,
+        label: sc.label,
+        expectedFrame: sc.expectedFrame,
+        detectedCutFrame: bestF,
+        deltaFrames,
+        deltaMs,
+        cutMad: Math.round(bestMad * 100) / 100,
+      });
+    }
+
+    let wordOverlaps = 0;
+    let oobWords = 0;
+    const sortedWords = [...timings.words].sort((a, b) => a.startSec - b.startSec);
+    for (let i = 0; i < sortedWords.length; i++) {
+      const w = sortedWords[i];
+      if (w.startSec < -0.005 || w.endSec > durationSec + 0.05) oobWords++;
+      if (i > 0 && sortedWords[i - 1].endSec > w.startSec + 0.005) wordOverlaps++;
+    }
+
+    sync = {
+      scenes: sceneResults,
+      maxAbsDriftFrames,
+      wordOverlaps,
+      oobWords,
+    };
+  }
+
+  const failures = [];
+  if (!video.bt709Valid) {
+    failures.push(`Invalid BT.709/YUV420p VUI: pixFmt=${pixFmt}, range=${colorRange}, space=${colorSpace}, primaries=${colorPrimaries}, trc=${colorTransfer}`);
+  }
+  if (video.codec === 'h264' && video.profile !== 'High') {
+    failures.push(`Expected H.264 High profile, got "${video.profile}"`);
+  }
+  if (audio) {
+    if (audio.truePeakDbtp !== null && audio.truePeakDbtp > maxTruePeakDbtp) {
+      failures.push(`Audio true peak ${audio.truePeakDbtp} dBTP exceeds max ${maxTruePeakDbtp} dBTP`);
+    }
+    if (audio.clippedSamples > 0) {
+      failures.push(`Audio contains ${audio.clippedSamples} clipped samples`);
+    }
+    if (audio.integratedLufs !== null && Math.abs(audio.integratedLufs - targetLufs) > lufsTol) {
+      failures.push(`Audio loudness ${audio.integratedLufs} LUFS outside ${targetLufs} +/- ${lufsTol} LUFS`);
+    }
+  }
+  if (visual.maxWhiteClipPct > maxWhiteClipPctLimit) {
+    failures.push(`White clipping ${visual.maxWhiteClipPct}% exceeds limit ${maxWhiteClipPctLimit}%`);
+  }
+  if (sync && sync.maxAbsDriftFrames > 0) {
+    failures.push(`Scene cut drift detected: maxAbsDriftFrames=${sync.maxAbsDriftFrames}`);
+  }
+
+  return {
+    mediaPath: abs,
+    pass: failures.length === 0,
+    failures,
+    video,
+    audio,
+    sync,
+    visual,
+    elapsedMs: Date.now() - t0,
+    memoryRssMb: Math.round(process.memoryUsage().rss / (1024 * 1024)),
+  };
+}
+
+/**
+ * Phase 3.2: `vektor_contact_sheet` — Single fast multi-seek FFmpeg pass producing ONE labeled JPEG grid.
+ */
+async function generateContactSheet(bins, opts) {
+  const t0 = Date.now();
+  if (!bins.ffmpeg || !bins.ffprobe) throw new Error('ffmpeg.exe / ffprobe.exe not found');
+  const absMedia = resolveProjectPath(opts.mediaPath);
+  if (!fs.existsSync(absMedia)) throw new Error(`Media file not found: ${absMedia}`);
+  const absOut = resolveProjectPath(opts.outputPath);
+  await fsp.mkdir(path.dirname(absOut), { recursive: true });
+
+  const probed = await probeMediaFile(absMedia);
+  const fps = probed.fps > 1 ? probed.fps : 30;
+  const srcW = probed.width || 1080;
+  const srcH = probed.height || 1920;
+  const dur = Math.max(0.1, probed.durationSec || 1);
+  const maxFrame = Math.max(0, Math.round(dur * fps) - 1);
+
+  const samples = [];
+  if (Array.isArray(opts.frames) && opts.frames.length > 0) {
+    for (const f of opts.frames) {
+      const fi = Math.max(0, Math.min(maxFrame, Math.round(Number(f))));
+      samples.push({ frame: fi, timeSec: fi / fps });
+    }
+  } else if (Array.isArray(opts.timestampsSec) && opts.timestampsSec.length > 0) {
+    for (const t of opts.timestampsSec) {
+      const ts = Math.max(0, Math.min(dur - 1 / fps, Number(t)));
+      const fi = Math.max(0, Math.min(maxFrame, Math.round(ts * fps)));
+      samples.push({ frame: fi, timeSec: fi / fps });
+    }
+  } else {
+    const count = 9;
+    for (let i = 0; i < count; i++) {
+      const frac = count > 1 ? i / (count - 1) : 0;
+      const fi = Math.round(frac * maxFrame);
+      samples.push({ frame: fi, timeSec: fi / fps });
+    }
+  }
+
+  const cols = Math.max(1, Math.min(8, Math.round(Number(opts.cols ?? 3))));
+  const rows = Math.ceil(samples.length / cols);
+  const tileWidth = Math.max(120, Math.min(1080, Math.round(Number(opts.tileWidth ?? 360) / 2) * 2));
+  const tileHeight = Math.max(120, Math.round(((tileWidth * srcH) / srcW) / 2) * 2);
+  const drawLabels = opts.drawLabels !== false;
+  const drawSafeZones = Boolean(opts.drawSafeZones);
+
+  const fontCandidates = [
+    'C:/Windows/Fonts/consolab.ttf',
+    'C:/Windows/Fonts/arialbd.ttf',
+    'C:/Windows/Fonts/segoeui.ttf',
+  ];
+  const fontFile = (fontCandidates.find((p) => fs.existsSync(p)) || fontCandidates[0]).replace(':', '\\:');
+  const fontSize = Math.max(12, Math.round(tileWidth * 0.042));
+
+  const ffArgs = ['-y', '-hide_banner', '-loglevel', 'error', '-nostdin'];
+  for (const s of samples) {
+    ffArgs.push('-ss', s.timeSec.toFixed(6), '-i', absMedia);
+  }
+
+  const filterLines = [];
+  const pads = [];
+  const isPortrait = srcH > srcW;
+  const railX = Math.round((920 / 1080) * tileWidth);
+  const capY = Math.round((1210 / 1920) * tileHeight);
+  const sqTop = Math.round((420 / 1920) * tileHeight);
+  const sqBot = Math.round((1500 / 1920) * tileHeight);
+
+  for (let i = 0; i < samples.length; i++) {
+    const s = samples[i];
+    const chain = [
+      `[${i}:v]trim=start_frame=0:end_frame=1,setpts=PTS-STARTPTS`,
+      `scale=${tileWidth}:${tileHeight}:flags=fast_bilinear`,
+      'format=yuv420p',
+    ];
+    if (drawSafeZones && isPortrait) {
+      chain.push(`drawbox=x=${railX}:y=0:w=2:h=${tileHeight}:color=0xF59E0B@0.85:t=fill`);
+      chain.push(`drawbox=x=0:y=${capY}:w=${tileWidth}:h=2:color=0x22D3EE@0.85:t=fill`);
+      chain.push(`drawbox=x=0:y=${sqTop}:w=${tileWidth}:h=2:color=0x4ADE80@0.75:t=fill`);
+      chain.push(`drawbox=x=0:y=${sqBot}:w=${tileWidth}:h=2:color=0x4ADE80@0.75:t=fill`);
+    }
+    if (drawLabels) {
+      const label = `f=${s.frame} | ${s.timeSec.toFixed(2)}s | lum=%{metadata\\:lavfi.signalstats.YAVG}`;
+      chain.push('signalstats');
+      chain.push(
+        `drawtext=fontfile='${fontFile}':text='${label}':x=6:y=6:fontsize=${fontSize}:fontcolor=white:box=1:boxcolor=black@0.75:boxborderw=4`
+      );
+    }
+    const pad = `[t${i}]`;
+    filterLines.push(`${chain.join(',')}${pad}`);
+    pads.push(pad);
+  }
+
+  filterLines.push(
+    `${pads.join('')}concat=n=${samples.length}:v=1:a=0,tile=${cols}x${rows}:margin=4:padding=4:color=0x111827[sheet]`
+  );
+
+  const scriptPath = path.join(os.tmpdir(), `vektor_cs_${Date.now()}_${process.pid}.txt`);
+  await fsp.writeFile(scriptPath, filterLines.join(';\n'), 'utf8');
+  try {
+    ffArgs.push(
+      '-/filter_complex', scriptPath,
+      '-map', '[sheet]',
+      '-frames:v', '1',
+      '-q:v', '3',
+      absOut
+    );
+    await execFileAsync(bins.ffmpeg, ffArgs, { windowsHide: true, timeout: 60_000, maxBuffer: 8 * 1024 * 1024 });
+  } finally {
+    await fsp.rm(scriptPath, { force: true }).catch(() => {});
+  }
+
+  const bytes = fs.existsSync(absOut) ? fs.statSync(absOut).size : 0;
+  return {
+    outputPath: absOut,
+    mediaPath: absMedia,
+    cols,
+    rows,
+    tileCount: samples.length,
+    tileWidth,
+    tileHeight,
+    drawLabels,
+    drawSafeZones,
+    bytes,
+    elapsedMs: Date.now() - t0,
+    samples: samples.map((s) => ({ frame: s.frame, timeSec: Math.round(s.timeSec * 1000) / 1000 })),
   };
 }
 
@@ -1229,17 +2007,18 @@ const TOOLS = [
   },
   {
     name: 'vektor_apply_timeline',
-    description: 'Transactional batch timeline editor (Roadmap 1.4): author or revise an entire multi-track project (sequence, mediaPaths, tracks, clips, graphics, keyframes, captions, captionStyle) in ONE schema-validated atomic MCP call with automatic mediaName->mediaId resolution, caption/safe-zone linting, and live hot-reload.',
+    description: 'Transactional batch timeline editor: author or revise an entire multi-track project (sequence, mediaPaths, tracks including FX tracks, clips including non-destructive effect clips, graphics, keyframes, captions, captionStyle) in ONE schema-validated atomic MCP call. Auto-resolves mediaPath/mediaName->mediaId, re-probes modified files on disk, prunes stale media on mode="replace", optionally resolves onWord+offsetSec from timingsJsonPath, runs caption/safe-zone linting, and hot-reloads vektor.exe.',
     inputSchema: {
       type: 'object',
       properties: {
         projectPath: { type: 'string' },
         name: { type: 'string' },
-        mode: { type: 'string', enum: ['replace', 'patch'], description: 'Default "patch". "replace" replaces tracks/clips/captions supplied; "patch" upserts by clip/track id.' },
+        mode: { type: 'string', enum: ['replace', 'patch'], description: 'Default "patch". "replace" replaces tracks/clips/captions supplied and prunes unreferenced media; "patch" upserts by clip/track id.' },
         sequence: { type: 'object', description: '{ width?, height?, fps?, aspectPreset?, backgroundFill? }' },
         mediaPaths: { type: 'array', items: { type: 'string' }, description: 'Optional local file paths to probe & register before resolving clips.' },
+        timingsJsonPath: { type: 'string', description: 'Optional word/scene timings JSON path to auto-resolve clip onWord + offsetSec timestamps to exact frame-aligned startSec.' },
         tracks: { type: 'array', items: { type: 'object' } },
-        clips: { type: 'array', items: { type: 'object' }, description: 'Each clip may reference mediaId, mediaName, or mediaPath.' },
+        clips: { type: 'array', items: { type: 'object' }, description: 'Each clip may reference mediaId, mediaName, or mediaPath, and optionally onWord + offsetSec, kind="effect" + effect:{type,intensity,punchScale,easing}, or inline effects[].' },
         captions: { type: 'array', items: { type: 'object' } },
         captionPreset: { type: 'string', enum: ['clean-auto', 'hormozi-pop', 'hyper-meme', 'podcast-minimal'] },
         captionStyle: { type: 'object' },
@@ -1550,7 +2329,7 @@ const TOOLS = [
   },
   {
     name: 'vektor_render_project',
-    description: 'Hardware-render any .vektor project to MP4 via Vektor Rust AMD AMF GPU fast-path engine. Supports profile ("master" | "audit"), optional alsoExportAuditPath (auto-creates <15 MB 720x1280@30fps -c:a copy QC copy in one call), and drawSafeZones QA burn-in!',
+    description: 'Hardware-render any .vektor project to zero-drift CFR broadcast-compliant MP4 (High profile, BT.709 VUI) via Vektor Rust AMD AMF GPU engine. Supports audioMode ("passthrough" | "encode" | "loudnorm"), loopSafeFadeMs, profile ("master" | "audit"), alsoExportAuditPath, drawSafeZones, and returns exact post-mux bytes, durationSec, nbFrames, colorSpace, lufs, and truePeakDbtp.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -1559,11 +2338,49 @@ const TOOLS = [
         codec: { type: 'string', enum: ['h264_amf', 'hevc_amf', 'libx264'] },
         qualityQp: { type: 'number' },
         mode: { type: 'string', enum: ['smart', 'full', 'lossless'] },
+        audioMode: { type: 'string', enum: ['passthrough', 'encode', 'loudnorm'], description: 'Default "passthrough" (-c:a copy when untouched; falls back to encode when mixing/FX active). "loudnorm" runs 2-pass EBU R128 (I=-14, TP=-1.5, LRA=7, 256k AAC 48kHz stereo).' },
+        loopSafeFadeMs: { type: 'number', description: 'Optional loop-safe hsin fade-out duration in ms (e.g. 45 -> 10ms fade-in + 45ms fade-out to exact 0.000 EOF sample).' },
+        audioBitrateKbps: { type: 'number', description: 'Optional AAC bitrate override (default 256 for master, 128 for audit).' },
         profile: { type: 'string', enum: ['master', 'audit'], description: 'Default "master". "audit" renders directly at 720p@30fps (<15 MB).' },
         alsoExportAuditPath: { type: 'string', description: 'Optional path to also transcode a neutral 720x1280@30fps (-c:a copy, <15 MB) QC copy immediately after master render.' },
         drawSafeZones: { type: 'boolean', description: 'Default false. Burns TikTok/Shorts UI safe-zone guides onto the render for QA.' },
       },
       required: ['projectPath'],
+    },
+  },
+  {
+    name: 'vektor_preflight_qc',
+    description: 'Zero-token deterministic broadcast, audio, sync, and visual QC gate (~3-6s, <150 MB streaming RAM). Checks High/BT.709 VUI, BS.1770-4 LUFS/4x True Peak/LRA/clipping/stereo/silence gaps/loop edge samples, optional timingsJsonPath scene cut drift & word overlaps, white clip %, blackout tail frames, and hook motion MAD.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        mediaPath: { type: 'string' },
+        timingsJsonPath: { type: 'string', description: 'Optional scene/word timings JSON to verify per-scene cut drift and word overlap/OOB bounds.' },
+        targetLufs: { type: 'number', description: 'Target integrated loudness in LUFS (default -14.0).' },
+        lufsTolerance: { type: 'number', description: 'Allowed LUFS tolerance (default 1.0).' },
+        maxTruePeakDbtp: { type: 'number', description: 'Maximum allowed True Peak in dBTP (default -1.0).' },
+        whiteClipThreshold: { type: 'number', description: 'Luma threshold 0..255 for white clipping check (default 245).' },
+        maxWhiteClipPct: { type: 'number', description: 'Fail threshold for white-clipped pixel % (default 15.0).' },
+      },
+      required: ['mediaPath'],
+    },
+  },
+  {
+    name: 'vektor_contact_sheet',
+    description: 'Fast vision-token-saving labeled JPEG contact sheet (~1.5-2.5s via FFmpeg multi-seek + tile). Produces ONE tiled grid with corner labels (f=N | T.TTs | lum=Y) and optional 9:16 safe-zone guides (x=920 rail, y=1210 caption line, 1:1 y=420..1500).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        mediaPath: { type: 'string' },
+        outputPath: { type: 'string' },
+        timestampsSec: { type: 'array', items: { type: 'number' } },
+        frames: { type: 'array', items: { type: 'number' } },
+        cols: { type: 'number', description: 'Grid columns (default 3).' },
+        tileWidth: { type: 'number', description: 'Each tile width in px (default 360).' },
+        drawLabels: { type: 'boolean', description: 'Burn corner frame/time/luma label on each tile (default true).' },
+        drawSafeZones: { type: 'boolean', description: 'Draw x=920 right-rail, y=1210 caption-line, and 1:1 safe-zone guides (default false).' },
+      },
+      required: ['mediaPath', 'outputPath'],
     },
   },
 ];
@@ -1734,6 +2551,26 @@ async function handleToolCall(name, args = {}) {
       proj.clips = proj.clips || [];
       proj.captions = proj.captions || [];
 
+      // Re-probe any existing cached media files that changed on disk (by size or mtimeMs/contentHash)!
+      let reProbedCount = 0;
+      for (let mi = 0; mi < proj.media.length; mi++) {
+        const m = proj.media[mi];
+        if (!m?.path || !fs.existsSync(m.path)) continue;
+        try {
+          const st = await fsp.stat(m.path);
+          const curHash = crypto
+            .createHash('sha1')
+            .update(`${m.path}|${st.size}|${Math.floor(st.mtimeMs)}`)
+            .digest('hex')
+            .slice(0, 16);
+          if (st.size !== m.fileSizeBytes || curHash !== m.contentHash) {
+            const refreshed = await probeMediaFile(m.path);
+            proj.media[mi] = { ...refreshed, id: m.id };
+            reProbedCount++;
+          }
+        } catch { /* keep existing */ }
+      }
+
       // Collect & auto-probe all media paths referenced directly in args.mediaPaths or clip.mediaPath
       const pathsToEnsure = new Set(args.mediaPaths || []);
       for (const rc of args.clips || []) {
@@ -1741,25 +2578,27 @@ async function handleToolCall(name, args = {}) {
       }
       for (const mp of pathsToEnsure) {
         const absM = path.isAbsolute(mp) ? mp : path.resolve(WORKSPACE, mp);
-        if (!proj.media.some((m) => m.path.toLowerCase() === absM.toLowerCase())) {
+        const existingIdx = proj.media.findIndex((m) => m.path.toLowerCase() === absM.toLowerCase());
+        if (existingIdx < 0) {
           const info = await probeMediaFile(absM);
           proj.media.push(info);
         }
       }
 
+      const timings = args.timingsJsonPath ? await loadTimingsFile(args.timingsJsonPath, proj.fps || 30) : null;
       const warnings = [];
       if (Array.isArray(args.tracks)) {
         const normTrack = (t) => ({
           id: t.id,
           name: t.name || t.id.toUpperCase(),
-          kind: ['video', 'audio', 'text'].includes(t.kind) ? t.kind : 'video',
-          order: Number(t.order ?? 0),
+          kind: ['video', 'audio', 'text', 'fx'].includes(t.kind) ? t.kind : 'video',
+          order: requireFiniteNumber(t.order, `track "${t.id}".order`, 0),
           muted: Boolean(t.muted),
           solo: Boolean(t.solo),
           hidden: Boolean(t.hidden),
           locked: Boolean(t.locked),
-          volume: t.volume !== undefined ? Number(t.volume) : 1,
-          pan: Number(t.pan ?? 0),
+          volume: requireFiniteNumber(t.volume, `track "${t.id}".volume`, 1),
+          pan: requireFiniteNumber(t.pan, `track "${t.id}".pan`, 0),
           autoSilenceDrop: Boolean(t.autoSilenceDrop),
         });
         if (mode === 'replace') {
@@ -1775,11 +2614,13 @@ async function handleToolCall(name, args = {}) {
       }
 
       if (Array.isArray(args.clips)) {
-        const normalized = args.clips.map((rc) => normalizeClipObject(rc, proj.media, warnings));
+        const normalized = args.clips.map((rc) =>
+          normalizeClipObject(rc, proj.media, warnings, timings, proj.fps || 30)
+        );
         // Auto-create any referenced track that does not yet exist
         for (const c of normalized) {
           if (!proj.tracks.some((t) => t.id === c.trackId)) {
-            const kind = c.kind === 'audio' ? 'audio' : c.kind === 'text' ? 'text' : 'video';
+            const kind = c.kind === 'audio' ? 'audio' : c.kind === 'text' ? 'text' : c.kind === 'effect' ? 'fx' : 'video';
             const order = kind === 'audio'
               ? Math.min(...proj.tracks.map((t) => t.order), 0) - 1
               : Math.max(...proj.tracks.map((t) => t.order), 0) + 1;
@@ -1798,6 +2639,15 @@ async function handleToolCall(name, args = {}) {
             else proj.clips.push(nc);
           }
         }
+      }
+
+      // Phase 4.2: Auto-prune stale unreferenced media[] entries on mode === 'replace'
+      let prunedMediaCount = 0;
+      if (mode === 'replace') {
+        const referencedIds = new Set(proj.clips.map((c) => c.mediaId).filter(Boolean));
+        const beforeCount = proj.media.length;
+        proj.media = proj.media.filter((m) => referencedIds.has(m.id));
+        prunedMediaCount = beforeCount - proj.media.length;
       }
 
       // Check same-track overlaps on video tracks
@@ -1838,6 +2688,8 @@ async function handleToolCall(name, args = {}) {
         height: proj.height,
         fps: proj.fps,
         mediaCount: proj.media.length,
+        prunedMediaCount,
+        reProbedCount,
         trackCount: proj.tracks.length,
         clipCount: proj.clips.length,
         captionCount: proj.captions.length,
@@ -2229,20 +3081,21 @@ async function handleToolCall(name, args = {}) {
       const { abs, proj } = await readProject(args.projectPath);
       const clip = (proj.clips || []).find((c) => c.id === args.clipId);
       if (!clip) throw new Error(`Clip not found: ${args.clipId}`);
+      if (!['x', 'y', 'scale', 'rotation', 'opacity'].includes(args.property)) {
+        throw new Error(`Validation error: invalid keyframe property "${args.property}" (must be x, y, scale, rotation, or opacity)`);
+      }
+      if (!Array.isArray(args.keyframes)) {
+        throw new Error('Validation error: "keyframes" must be an array');
+      }
       clip.keyframes = clip.keyframes || {};
-      const kfs = (args.keyframes || [])
-        .map((k) => ({
-          id: uid('kf'),
-          timeOffsetSec: Number(k.timeOffsetSec),
-          value: Number(k.value),
-          easing: VALID_EASINGS.has(k.easing) ? k.easing : 'easeInOut',
-        }))
+      const kfs = args.keyframes
+        .map((k, ki) => parseKeyframeItem(k, `keyframes[${ki}] on clip "${args.clipId}".${args.property}`))
         .sort((a, b) => a.timeOffsetSec - b.timeOffsetSec);
       if (kfs.length === 0) delete clip.keyframes[args.property];
       else clip.keyframes[args.property] = kfs;
       await writeProjectAtomic(abs, proj);
       const reloadRes = args.reloadInApp ? await openProjectInApp(abs, false) : null;
-      return { clipId: args.clipId, property: args.property, keyframeCount: kfs.length, reloadRes };
+      return { clipId: args.clipId, property: args.property, keyframeCount: kfs.length, keyframes: kfs, reloadRes };
     }
 
     case 'vektor_delete_clip': {
@@ -2938,11 +3791,22 @@ async function handleToolCall(name, args = {}) {
       const baseName = path.basename(absProj, path.extname(absProj));
       const profile = args.profile || 'master';
       const outPath = args.outputPath ? resolveProjectPath(args.outputPath) : path.join(os.tmpdir(), `${baseName}_${profile}.mp4`);
+      await fsp.mkdir(path.dirname(outPath), { recursive: true });
       const codec = args.codec || 'h264_amf';
       const qp = String(args.qualityQp ?? (profile === 'audit' ? 25 : 20));
       const mode = args.mode || 'smart';
+      const audioMode = args.audioMode || 'passthrough';
+      if (!VALID_AUDIO_MODES.has(audioMode)) {
+        throw new Error(`Validation error: invalid audioMode "${audioMode}" (must be passthrough, encode, or loudnorm)`);
+      }
+      const loopSafeFadeMs = Math.max(0, Math.round(requireFiniteNumber(args.loopSafeFadeMs, 'loopSafeFadeMs', 0)));
 
-      const cliArgs = [absProj, outPath, codec, qp, mode];
+      const cliArgs = [absProj, outPath, codec, qp, mode, '--audio-mode', audioMode];
+      if (loopSafeFadeMs > 0) cliArgs.push('--loop-safe-fade-ms', String(loopSafeFadeMs));
+      if (args.audioBitrateKbps !== undefined) {
+        const abr = Math.max(96, Math.min(320, Math.round(requireFiniteNumber(args.audioBitrateKbps, 'audioBitrateKbps'))));
+        cliArgs.push('--audio-bitrate', String(abr));
+      }
       if (profile === 'audit') cliArgs.push('--audit');
       if (args.drawSafeZones) cliArgs.push('--safe-zones');
 
@@ -2951,7 +3815,8 @@ async function handleToolCall(name, args = {}) {
         cliArgs,
         { cwd: WORKSPACE, windowsHide: true, timeout: 600_000, maxBuffer: 8 * 1024 * 1024 }
       );
-      const masterSizeMb = fs.existsSync(outPath) ? Math.round((fs.statSync(outPath).size / (1024 * 1024)) * 100) / 100 : null;
+      const postMux = await probeRenderedOutput(bins, outPath);
+      const masterSizeMb = postMux ? Math.round((postMux.bytes / (1024 * 1024)) * 100) / 100 : null;
 
       // Optional one-click neutral Audit QC copy (720x1280 @ 30fps, -c:a copy, <15 MB)
       let auditPath = null;
@@ -2961,7 +3826,9 @@ async function handleToolCall(name, args = {}) {
         await fsp.mkdir(path.dirname(auditPath), { recursive: true });
         const masterProbe = await probeMediaFile(outPath);
         const isPortrait = masterProbe.height > masterProbe.width;
-        const scaleExpr = isPortrait ? 'scale=720:1280:flags=fast_bilinear,fps=30,format=nv12' : 'scale=1280:720:flags=fast_bilinear,fps=30,format=nv12';
+        const scaleExpr = isPortrait
+          ? 'scale=720:1280:flags=fast_bilinear,fps=30,setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709,format=nv12'
+          : 'scale=1280:720:flags=fast_bilinear,fps=30,setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709,format=nv12';
         const auditArgs = [
           '-y', '-hide_banner', '-loglevel', 'error', '-nostdin',
           '-hwaccel', 'd3d11va', '-i', outPath,
@@ -2969,18 +3836,21 @@ async function handleToolCall(name, args = {}) {
           '-c:v', codec === 'libx264' ? 'libx264' : 'h264_amf',
         ];
         if (codec === 'libx264') {
-          auditArgs.push('-preset', 'veryfast', '-crf', '26');
+          auditArgs.push('-preset', 'veryfast', '-crf', '26', '-pix_fmt', 'yuv420p', '-profile:v', 'high', '-level', '4.0');
         } else {
-          auditArgs.push('-usage', 'ultralowlatency', '-quality', 'speed', '-rc', 'cqp', '-qp_i', '25', '-qp_p', '27');
+          auditArgs.push('-usage', 'ultralowlatency', '-quality', 'speed', '-profile:v', 'high', '-level', '4.0', '-rc', 'cqp', '-qp_i', '25', '-qp_p', '27');
         }
-        auditArgs.push('-c:a', 'copy', '-movflags', '+faststart', auditPath);
+        auditArgs.push(
+          '-colorspace', 'bt709', '-color_primaries', 'bt709', '-color_trc', 'bt709', '-color_range', 'tv',
+          '-bsf:v', 'h264_metadata=colour_primaries=1:transfer_characteristics=1:matrix_coefficients=1:video_full_range_flag=0',
+          '-c:a', 'copy', '-movflags', '+faststart', auditPath
+        );
         try {
           await execFileAsync(bins.ffmpeg, auditArgs, { windowsHide: true, timeout: 120_000 });
         } catch {
-          // Software x264 fallback if AMF rejects an unusual input
           await execFileAsync(
             bins.ffmpeg,
-            ['-y', '-hide_banner', '-loglevel', 'error', '-nostdin', '-i', outPath, '-vf', scaleExpr.replace(',format=nv12', ',format=yuv420p'), '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '26', '-c:a', 'copy', '-movflags', '+faststart', auditPath],
+            ['-y', '-hide_banner', '-loglevel', 'error', '-nostdin', '-i', outPath, '-vf', scaleExpr.replace(',format=nv12', ',format=yuv420p'), '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '26', '-pix_fmt', 'yuv420p', '-profile:v', 'high', '-level', '4.0', '-colorspace', 'bt709', '-color_primaries', 'bt709', '-color_trc', 'bt709', '-color_range', 'tv', '-bsf:v', 'h264_metadata=colour_primaries=1:transfer_characteristics=1:matrix_coefficients=1:video_full_range_flag=0', '-c:a', 'copy', '-movflags', '+faststart', auditPath],
             { windowsHide: true, timeout: 120_000 }
           );
         }
@@ -2995,12 +3865,35 @@ async function handleToolCall(name, args = {}) {
         codec,
         qualityQp: Number(qp),
         mode,
+        audioMode,
+        loopSafeFadeMs,
+        bytes: postMux?.bytes ?? null,
+        durationSec: postMux?.durationSec ?? null,
+        nbFrames: postMux?.nbFrames ?? null,
+        colorSpace: postMux?.colorSpace ?? null,
+        colorPrimaries: postMux?.colorPrimaries ?? null,
+        colorTransfer: postMux?.colorTransfer ?? null,
+        colorRange: postMux?.colorRange ?? null,
+        videoProfile: postMux?.profile ?? null,
+        videoLevel: postMux?.level ?? null,
+        lufs: postMux?.lufs ?? null,
+        truePeakDbtp: postMux?.truePeakDbtp ?? null,
         masterSizeMb,
         auditPath,
         auditSizeMb,
         summary: stdout.trim(),
         stderr: stderr.trim() || undefined,
       };
+    }
+
+    case 'vektor_preflight_qc': {
+      const bins = getBinaries();
+      return runPreflightQc(bins, args);
+    }
+
+    case 'vektor_contact_sheet': {
+      const bins = getBinaries();
+      return generateContactSheet(bins, args);
     }
 
     default:
@@ -3028,7 +3921,7 @@ process.stdin.on('data', async (chunk) => {
 
     try {
       if (method === 'initialize') {
-        sendResponse({ jsonrpc: '2.0', id, result: { protocolVersion: (params && params.protocolVersion) || '2024-11-05', capabilities: { tools: {} }, serverInfo: { name: 'vektor_studio', version: '0.3.0' } } });
+        sendResponse({ jsonrpc: '2.0', id, result: { protocolVersion: (params && params.protocolVersion) || '2024-11-05', capabilities: { tools: {} }, serverInfo: { name: 'vektor_studio', version: '0.4.0' } } });
       } else if (method === 'ping') {
         sendResponse({ jsonrpc: '2.0', id, result: {} });
       } else if (method === 'tools/list') {

@@ -49,6 +49,84 @@ fn escape_ass_text(s: &str) -> String {
         .replace('\n', "\\N")
 }
 
+/// Returns true if two adjacent words form an atomic numeric time/room/unit pair
+/// (e.g. "2 AM", "3 AM", "Room 404", "Door 404", "Key 404", "Floor 13", "Rule 3")
+/// that must never be split across caption pills or wrapped across lines.
+pub fn is_atomic_caption_pair(prev: &str, next: &str) -> bool {
+    let p_clean = prev
+        .trim()
+        .trim_matches(|c: char| !c.is_alphanumeric() && c != ':' && c != '#')
+        .to_lowercase();
+    let n_clean = next
+        .trim()
+        .trim_matches(|c: char| !c.is_alphanumeric() && c != ':' && c != '#' && c != '/')
+        .to_lowercase();
+
+    if p_clean.is_empty() || n_clean.is_empty() {
+        return false;
+    }
+
+    // 1. Numeric time + AM/PM/timezone ("2 AM", "3 AM", "12:00 AM", "3:30 PM")
+    let p_is_time_num = p_clean.chars().all(|c| c.is_ascii_digit() || c == ':')
+        && p_clean.chars().any(|c| c.is_ascii_digit());
+    if p_is_time_num
+        && matches!(
+            n_clean.as_str(),
+            "am" | "pm" | "wib" | "wita" | "wit" | "km/h" | "mph" | "fps" | "hz" | "db" | "ms"
+                | "sec" | "min" | "hr" | "hrs" | "hour" | "hours" | "day" | "days" | "night"
+                | "nights" | "percent"
+        )
+    {
+        return true;
+    }
+
+    // 2. Room/Door/Key/Rule/Floor/Shift label + numeric ID ("Room 404", "Door 404", "Key 404")
+    let n_trimmed = n_clean.trim_start_matches('#');
+    let n_is_num_id = !n_trimmed.is_empty()
+        && n_trimmed.chars().next().map(|c| c.is_ascii_digit()).unwrap_or(false)
+        && n_trimmed.chars().all(|c| c.is_ascii_alphanumeric());
+    if n_is_num_id
+        && matches!(
+            p_clean.as_str(),
+            "room" | "door" | "key" | "floor" | "level" | "unit" | "apt" | "suite" | "gate"
+                | "cell" | "ward" | "hall" | "cam" | "camera" | "tape" | "log" | "file" | "rule"
+                | "step" | "part" | "ep" | "episode" | "chapter" | "scene" | "day" | "night"
+                | "shift" | "no" | "number" | "#"
+        )
+    {
+        return true;
+    }
+
+    false
+}
+
+/// Joins words for ASS rendering, inserting ASS hard space `\h` between atomic pairs
+/// ("2\hAM", "Room\h404") so libass never breaks them across lines.
+fn join_words_preserving_atomic_pairs(raw_words: &[String], rendered: &[String]) -> String {
+    let mut out = String::new();
+    for i in 0..rendered.len() {
+        if i > 0 {
+            if is_atomic_caption_pair(&raw_words[i - 1], &raw_words[i]) {
+                out.push_str("\\h");
+            } else {
+                out.push(' ');
+            }
+        }
+        out.push_str(&rendered[i]);
+    }
+    out
+}
+
+/// Applies atomic pair non-breaking `\h` protection to plain cue text.
+fn protect_atomic_pairs_in_text(text: &str) -> String {
+    let raw: Vec<String> = text.split_whitespace().map(|s| s.to_string()).collect();
+    if raw.len() < 2 {
+        return escape_ass_text(text);
+    }
+    let escaped: Vec<String> = raw.iter().map(|w| escape_ass_text(w)).collect();
+    join_words_preserving_atomic_pairs(&raw, &escaped)
+}
+
 /// Generates approximate word-level timings when a caption cue only has plain SRT text.
 fn derive_word_timings(cue: &ExportCaption) -> Vec<ExportWordTiming> {
     if !cue.words.is_empty() {
@@ -244,7 +322,7 @@ pub fn compile_ass_script(
             } else {
                 cue.text.clone()
             };
-            let escaped = escape_ass_text(&txt_raw);
+            let escaped = protect_atomic_pairs_in_text(&txt_raw);
             ass.push_str(&format!(
                 "Dialogue: 0,{},{},Default,,0,0,0,,{{\\fad(80,80)}}{escaped}\n",
                 format_ass_time(st),
@@ -302,12 +380,13 @@ pub fn compile_ass_script(
                 }
             }
 
+            let raw_words_for_join: Vec<String> = words.iter().map(|w| w.word.clone()).collect();
             ass.push_str(&format!(
                 "Dialogue: 0,{},{},Default,,0,0,0,,{}{}\n",
                 format_ass_time(st),
                 format_ass_time(en),
                 line_tags,
-                rendered_words.join(" ")
+                join_words_preserving_atomic_pairs(&raw_words_for_join, &rendered_words)
             ));
         }
     }
@@ -359,5 +438,37 @@ mod tests {
                 assert!(ass.contains("\\c&H"));
             }
         }
+    }
+
+    #[test]
+    fn keeps_atomic_time_and_room_pairs_unbreakable_in_ass() {
+        assert!(is_atomic_caption_pair("2", "AM"));
+        assert!(is_atomic_caption_pair("3", "AM."));
+        assert!(is_atomic_caption_pair("Room", "404"));
+        assert!(is_atomic_caption_pair("Door", "404!"));
+        assert!(is_atomic_caption_pair("Key", "404"));
+        assert!(!is_atomic_caption_pair("Hello", "world"));
+
+        let cues = vec![ExportCaption {
+            id: "c1".into(),
+            start_sec: 0.0,
+            end_sec: 2.0,
+            text: "At 3 AM check Room 404".into(),
+            words: vec![
+                ExportWordTiming { word: "At".into(), start_sec: 0.0, end_sec: 0.3, emphasis: false },
+                ExportWordTiming { word: "3".into(), start_sec: 0.3, end_sec: 0.6, emphasis: false },
+                ExportWordTiming { word: "AM".into(), start_sec: 0.6, end_sec: 0.9, emphasis: false },
+                ExportWordTiming { word: "check".into(), start_sec: 0.9, end_sec: 1.2, emphasis: false },
+                ExportWordTiming { word: "Room".into(), start_sec: 1.2, end_sec: 1.6, emphasis: false },
+                ExportWordTiming { word: "404".into(), start_sec: 1.6, end_sec: 2.0, emphasis: true },
+            ],
+        }];
+        let style = ExportCaptionStyle {
+            preset: "clean-auto".into(),
+            ..Default::default()
+        };
+        let ass = compile_ass_script(&cues, &style, 1080, 1920, 0.0, 2.0).unwrap();
+        assert!(ass.contains("3\\hAM"), "Expected non-breaking space in 3 AM: {ass}");
+        assert!(ass.contains("Room\\h404"), "Expected non-breaking space in Room 404: {ass}");
     }
 }

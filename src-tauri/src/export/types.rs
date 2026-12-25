@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 #[serde(rename_all = "camelCase")]
 pub struct ExportRequest {
     pub output_path: String,
-    pub mode: String, // "lossless" | "smart" | "encode"
+    pub mode: String, // "lossless" | "smart" | "encode" | "full"
     pub width: u32,
     pub height: u32,
     pub fps: f64,
@@ -23,22 +23,40 @@ pub struct ExportRequest {
     pub caption_style: ExportCaptionStyle,
     #[serde(default)]
     pub draw_safe_zones: bool,
+    #[serde(default = "default_audio_mode")]
+    pub audio_mode: String, // "passthrough" | "encode" | "loudnorm"
+    #[serde(default)]
+    pub loop_safe_fade_ms: u32, // e.g. 45 -> 10ms hsin fade-in + 45ms hsin fade-out
 }
 
 fn default_bg_fill() -> String {
     "black".to_string()
 }
 
+fn default_audio_mode() -> String {
+    "passthrough".to_string()
+}
+
+fn default_one() -> f64 {
+    1.0
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ExportTrack {
     pub id: String,
-    pub kind: String, // "video" | "audio" | "text"
+    pub kind: String, // "video" | "audio" | "text" | "fx"
+    #[serde(default)]
     pub order: i32,
+    #[serde(default)]
     pub muted: bool,
+    #[serde(default)]
     pub solo: bool,
+    #[serde(default)]
     pub hidden: bool,
+    #[serde(default = "default_one")]
     pub volume: f64,
+    #[serde(default)]
     pub pan: f64,
     #[serde(default)]
     pub auto_silence_drop: bool,
@@ -47,6 +65,7 @@ pub struct ExportTrack {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ExportKeyframe {
+    #[serde(alias = "timeSec")]
     pub time_offset_sec: f64,
     pub value: f64,
     #[serde(default = "default_easing")]
@@ -192,20 +211,72 @@ impl ExportAudioFx {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct ExportEffectConfig {
+    #[serde(rename = "type", alias = "kind")]
+    pub effect_type: String, // "impact-burst" | "punch-zoom" | "rgb-glitch" | "vhs-scanline" | "hard-blackout"
+    #[serde(default = "default_fx_intensity")]
+    pub intensity: f64,
+    #[serde(default = "default_fx_punch_scale")]
+    pub punch_scale: f64,
+    #[serde(default = "default_fx_easing")]
+    pub easing: String,
+    #[serde(default)]
+    pub target_track_id: Option<String>,
+    #[serde(default)]
+    pub scope: Option<String>, // "v1" (default) | "master"
+}
+
+fn default_fx_intensity() -> f64 {
+    0.35
+}
+fn default_fx_punch_scale() -> f64 {
+    1.06
+}
+fn default_fx_easing() -> String {
+    "easeOutBack".to_string()
+}
+fn default_fx_dur() -> f64 {
+    0.25
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportClipEffect {
+    #[serde(default)]
+    pub id: Option<String>,
+    #[serde(default, alias = "startOffsetSec")]
+    pub start_sec: f64,
+    #[serde(default = "default_fx_dur")]
+    pub duration_sec: f64,
+    #[serde(flatten)]
+    pub effect: ExportEffectConfig,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ExportClip {
     pub id: String,
     pub track_id: String,
+    #[serde(default)]
     pub media_id: Option<String>,
-    pub kind: String, // "video" | "audio" | "image" | "text" | "adjustment"
+    pub kind: String, // "video" | "audio" | "image" | "text" | "adjustment" | "graphic" | "effect"
     pub start_sec: f64,
     pub duration_sec: f64,
+    #[serde(default)]
     pub source_in_sec: f64,
+    #[serde(default = "default_one")]
     pub speed: f64,
+    #[serde(default = "default_one")]
     pub volume: f64,
+    #[serde(default)]
     pub muted: bool,
+    #[serde(default)]
     pub fade_in_sec: f64,
+    #[serde(default)]
     pub fade_out_sec: f64,
+    #[serde(default)]
     pub transform: ExportTransform,
+    #[serde(default)]
     pub color: ExportColorGrade,
     #[serde(default)]
     pub keyframes: ExportKeyframes,
@@ -215,11 +286,18 @@ pub struct ExportClip {
     pub mask: ExportMask,
     #[serde(default)]
     pub audio_fx: ExportAudioFx,
+    #[serde(default)]
     pub transition_in: Option<ExportTransition>,
+    #[serde(default)]
     pub transition_out: Option<ExportTransition>,
+    #[serde(default)]
     pub text: Option<ExportTextStyle>,
     #[serde(default)]
     pub graphic: Option<ExportGraphicConfig>,
+    #[serde(default)]
+    pub effect: Option<ExportEffectConfig>,
+    #[serde(default)]
+    pub effects: Vec<ExportClipEffect>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]

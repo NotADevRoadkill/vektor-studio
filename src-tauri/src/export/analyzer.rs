@@ -17,11 +17,24 @@ pub struct LosslessEligibility {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct SmartSegment {
+    pub start_frame: i64,
+    pub end_frame: i64,
     pub start_sec: f64,
     pub end_sec: f64,
     pub is_clean: bool,
     pub clean_clip_id: Option<String>,
     pub clean_source_in_sec: f64,
+    pub clean_source_in_frame: i64,
+}
+
+#[inline]
+pub fn sec_to_frame(t: f64, fps: f64) -> i64 {
+    (t * fps).round() as i64
+}
+
+#[inline]
+pub fn frame_to_sec(f: i64, fps: f64) -> f64 {
+    (f as f64) / fps
 }
 
 pub fn is_default_transform(t: &ExportTransform) -> bool {
@@ -70,20 +83,41 @@ pub fn is_clip_untouched(clip: &ExportClip) -> bool {
         && clip.fade_out_sec <= 0.01
         && (clip.volume - 1.0).abs() <= 0.02
         && !clip.muted
+        && clip.effects.is_empty()
 }
 
-/// Partitions the export range into contiguous Clean (bit-exact stream-copy) vs Dirty (GPU render) intervals.
-/// This enables Premiere/LosslessCut-style Smart Rendering (up to 20x faster with 0% quality loss on clean spans).
+/// Checks if a video clip is untouched EXCEPT for possible localized inline `effects[]`.
+fn is_clip_base_untouched(clip: &ExportClip) -> bool {
+    is_default_transform(&clip.transform)
+        && is_default_color(&clip.color)
+        && !clip.keyframes.has_any_animation()
+        && !clip.chroma_key.enabled
+        && (clip.mask.shape.is_empty() || clip.mask.shape == "none")
+        && !clip.audio_fx.is_active()
+        && (clip.speed - 1.0).abs() < 1e-3
+        && clip.transition_in.is_none()
+        && clip.transition_out.is_none()
+        && clip.fade_in_sec <= 0.01
+        && clip.fade_out_sec <= 0.01
+        && (clip.volume - 1.0).abs() <= 0.02
+        && !clip.muted
+}
+
+/// Partitions the export range into contiguous Clean (bit-exact stream-copy) vs Dirty (GPU render) intervals
+/// using exact integer frame indices so segment seams have 0.0ms drift.
 pub fn plan_smart_segments(
     req: &ExportRequest,
     registry: &HashMap<String, MediaInfo>,
 ) -> Vec<SmartSegment> {
-    let range_start = req.range_start_sec.unwrap_or(0.0).max(0.0);
-    let range_end = req
+    let fps = req.fps.clamp(15.0, 120.0);
+    let range_start_sec = req.range_start_sec.unwrap_or(0.0).max(0.0);
+    let range_end_sec = req
         .range_end_sec
         .unwrap_or(req.total_duration_sec)
-        .max(range_start);
-    if range_end - range_start < 0.05 {
+        .max(range_start_sec);
+    let range_start_f = sec_to_frame(range_start_sec, fps).max(0);
+    let range_end_f = sec_to_frame(range_end_sec, fps);
+    if range_end_f <= range_start_f {
         return Vec::new();
     }
 
@@ -91,68 +125,86 @@ pub fn plan_smart_segments(
     let target_w = (req.width.max(320) / 2) * 2;
     let target_h = (req.height.max(180) / 2) * 2;
     let want_hevc = req.codec == "hevc_amf";
+    let min_clean_frames = sec_to_frame(1.5, fps).max(15);
 
-    // Collect all event boundary timestamps inside [range_start, range_end]
-    let mut pts = vec![range_start, range_end];
+    // Collect all event boundary frame indices inside [range_start_f, range_end_f]
+    let mut frame_pts = vec![range_start_f, range_end_f];
     for c in &req.clips {
         if track_map.get(c.track_id.as_str()).map(|t| t.hidden).unwrap_or(false) {
             continue;
         }
-        let s = c.start_sec.clamp(range_start, range_end);
-        let e = (c.start_sec + c.duration_sec).clamp(range_start, range_end);
-        if e > s + 0.005 {
-            pts.push(s);
-            pts.push(e);
+        let s = sec_to_frame(c.start_sec, fps).clamp(range_start_f, range_end_f);
+        let e = sec_to_frame(c.start_sec + c.duration_sec, fps).clamp(range_start_f, range_end_f);
+        if e > s {
+            frame_pts.push(s);
+            frame_pts.push(e);
+        }
+        for fx in &c.effects {
+            let fs = sec_to_frame(c.start_sec + fx.start_sec, fps).clamp(range_start_f, range_end_f);
+            let fe = sec_to_frame(c.start_sec + fx.start_sec + fx.duration_sec, fps).clamp(range_start_f, range_end_f);
+            if fe > fs {
+                frame_pts.push(fs);
+                frame_pts.push(fe);
+            }
         }
     }
     for cap in &req.captions {
-        let s = cap.start_sec.clamp(range_start, range_end);
-        let e = cap.end_sec.clamp(range_start, range_end);
-        if e > s + 0.005 {
-            pts.push(s);
-            pts.push(e);
+        let s = sec_to_frame(cap.start_sec, fps).clamp(range_start_f, range_end_f);
+        let e = sec_to_frame(cap.end_sec, fps).clamp(range_start_f, range_end_f);
+        if e > s {
+            frame_pts.push(s);
+            frame_pts.push(e);
         }
     }
 
-    pts.sort_by(|a, b| a.total_cmp(b));
-    let mut uniq: Vec<f64> = Vec::with_capacity(pts.len());
-    for p in pts {
-        if uniq.last().map(|&last| (p - last).abs() > 0.01).unwrap_or(true) {
-            uniq.push(p);
-        }
-    }
+    frame_pts.sort_unstable();
+    frame_pts.dedup();
 
     let mut raw_segments = Vec::new();
-    for win in uniq.windows(2) {
-        let a = win[0];
-        let b = win[1];
-        if b - a < 0.02 {
+    for win in frame_pts.windows(2) {
+        let a_f = win[0];
+        let b_f = win[1];
+        if b_f <= a_f {
             continue;
         }
-        let mid = (a + b) * 0.5;
+        let mid_sec = frame_to_sec(a_f, fps) + frame_to_sec(b_f - a_f, fps) * 0.5;
 
         let active_clips: Vec<&ExportClip> = req
             .clips
             .iter()
             .filter(|c| !track_map.get(c.track_id.as_str()).map(|t| t.hidden).unwrap_or(false))
-            .filter(|c| mid >= c.start_sec && mid <= c.start_sec + c.duration_sec)
+            .filter(|c| {
+                let cs = sec_to_frame(c.start_sec, fps);
+                let ce = sec_to_frame(c.start_sec + c.duration_sec, fps);
+                a_f >= cs && b_f <= ce && ce > cs
+            })
             .collect();
 
-        let has_caption = req.captions.iter().any(|cap| mid >= cap.start_sec && mid <= cap.end_sec);
+        let has_caption = req.captions.iter().any(|cap| {
+            let cs = sec_to_frame(cap.start_sec, fps);
+            let ce = sec_to_frame(cap.end_sec, fps);
+            a_f < ce && b_f > cs
+        });
 
         let mut is_clean = false;
         let mut clean_clip_id = None;
         let mut clean_source_in_sec = 0.0;
+        let mut clean_source_in_frame = 0i64;
 
-        // Clean interval: exactly 1 untouched video clip, no captions/overlays/audio tracks,
-        // matching target resolution, fps, and target codec family, and >= 1.5s long (worth stream-copying).
-        if !req.draw_safe_zones && !has_caption && active_clips.len() == 1 && (b - a) >= 1.5 {
+        // Clean interval: exactly 1 untouched video clip, no captions/overlays/FX/audio tracks,
+        // matching target resolution, fps, and target codec family, and >= 1.5s long.
+        if !req.draw_safe_zones && !has_caption && active_clips.len() == 1 && (b_f - a_f) >= min_clean_frames {
             let clip = active_clips[0];
             let track = track_map.get(clip.track_id.as_str());
             let track_clean = track
                 .map(|t| !t.muted && !t.auto_silence_drop && (t.volume - 1.0).abs() <= 0.02 && t.pan.abs() <= 0.02)
                 .unwrap_or(true);
-            if clip.kind == "video" && is_clip_untouched(clip) && track_clean {
+            let has_inline_fx = clip.effects.iter().any(|fx| {
+                let fs = clip.start_sec + fx.start_sec;
+                let fe = fs + fx.duration_sec;
+                mid_sec >= fs && mid_sec <= fe
+            });
+            if clip.kind == "video" && is_clip_base_untouched(clip) && !has_inline_fx && track_clean {
                 if let Some(info) = clip.media_id.as_ref().and_then(|id| registry.get(id)) {
                     let codec_matches = match info.video_codec.as_deref() {
                         Some("h264") => !want_hevc,
@@ -160,22 +212,28 @@ pub fn plan_smart_segments(
                         _ => false,
                     };
                     let dims_match = info.width == target_w && info.height == target_h;
-                    let fps_match = (info.fps - req.fps).abs() < 0.25;
+                    let fps_match = (info.fps - req.fps).abs() < 0.05;
                     if codec_matches && dims_match && fps_match {
                         is_clean = true;
                         clean_clip_id = Some(clip.id.clone());
-                        clean_source_in_sec = clip.source_in_sec + (a - clip.start_sec);
+                        let clip_start_f = sec_to_frame(clip.start_sec, fps);
+                        let src_in_f = sec_to_frame(clip.source_in_sec, fps) + (a_f - clip_start_f);
+                        clean_source_in_frame = src_in_f.max(0);
+                        clean_source_in_sec = frame_to_sec(clean_source_in_frame, fps);
                     }
                 }
             }
         }
 
         raw_segments.push(SmartSegment {
-            start_sec: a,
-            end_sec: b,
+            start_frame: a_f,
+            end_frame: b_f,
+            start_sec: frame_to_sec(a_f, fps),
+            end_sec: frame_to_sec(b_f, fps),
             is_clean,
             clean_clip_id,
             clean_source_in_sec,
+            clean_source_in_frame,
         });
     }
 
@@ -184,6 +242,7 @@ pub fn plan_smart_segments(
     for seg in raw_segments {
         if let Some(last) = merged.last_mut() {
             if !last.is_clean && !seg.is_clean {
+                last.end_frame = seg.end_frame;
                 last.end_sec = seg.end_sec;
                 continue;
             }
@@ -243,7 +302,7 @@ pub fn analyze_lossless_eligibility(
             }
             "text" => has_text = true,
             "image" | "graphic" => has_image = true,
-            "adjustment" => has_text = true,
+            "adjustment" | "effect" => has_text = true,
             _ => {}
         }
     }
@@ -306,6 +365,10 @@ pub fn analyze_lossless_eligibility(
         }
         if clip.transition_in.is_some() || clip.transition_out.is_some() {
             reasons.push("Video transitions require rendering".into());
+            break;
+        }
+        if !clip.effects.is_empty() {
+            reasons.push("Inline clip effects require rendering".into());
             break;
         }
         if clip.fade_in_sec > 0.01 || clip.fade_out_sec > 0.01 || (clip.volume - 1.0).abs() > 0.02 {
@@ -426,6 +489,8 @@ mod tests {
             transition_out: None,
             text: None,
             graphic: None,
+            effect: None,
+            effects: vec![],
         }
     }
 
@@ -471,6 +536,8 @@ mod tests {
             background_fill: "black".into(),
             caption_style: Default::default(),
             draw_safe_zones: false,
+            audio_mode: "passthrough".into(),
+            loop_safe_fade_ms: 0,
         }
     }
 
@@ -547,6 +614,8 @@ mod tests {
                 animation_duration_sec: 0.5,
             }),
             graphic: None,
+            effect: None,
+            effects: vec![],
         };
         let req = base_req(vec![v1, title], 60.0);
         let segs = plan_smart_segments(&req, &reg);

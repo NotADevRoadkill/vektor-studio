@@ -1021,8 +1021,23 @@ button:disabled {
   border-right: 1px solid var(--border-subtle);
   display: flex;
   flex-direction: column;
-  padding-top: 24px; /* matches canvas ruler height */
   overflow: hidden;
+}
+.track-headers-ruler-spacer {
+  height: 24px; /* matches canvas ruler height */
+  flex-shrink: 0;
+  background: #11151E;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+}
+.track-headers-viewport {
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+}
+.track-headers-list {
+  display: flex;
+  flex-direction: column;
+  will-change: transform;
 }
 
 .track-header-row {
@@ -1046,8 +1061,11 @@ button:disabled {
   font-weight: 700;
   padding: 1px 6px;
   border-radius: 3px;
-  min-width: 28px;
+  min-width: 24px;
   text-align: center;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .track-badge.video {
   background: rgba(59, 130, 246, 0.2);
@@ -1103,6 +1121,28 @@ button:disabled {
   width: 100%;
   height: 100%;
   display: block;
+}
+.timeline-vscroll-track {
+  position: absolute;
+  top: 24px;
+  right: 0;
+  bottom: 0;
+  width: 10px;
+  background: rgba(8, 10, 14, 0.55);
+  border-left: 1px solid rgba(255, 255, 255, 0.05);
+  z-index: 4;
+}
+.timeline-vscroll-thumb {
+  width: 6px;
+  margin: 0 2px;
+  border-radius: 9999px;
+  background: rgba(148, 163, 184, 0.42);
+  cursor: pointer;
+  transition: background 0.12s ease;
+}
+.timeline-vscroll-thumb:hover,
+.timeline-vscroll-thumb:active {
+  background: rgba(255, 84, 54, 0.78);
 }
 
 /* Modals */

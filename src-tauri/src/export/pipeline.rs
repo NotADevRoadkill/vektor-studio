@@ -1,10 +1,12 @@
 use crate::error::{VektorError, VektorResult};
-use crate::export::analyzer::{is_default_transform, plan_smart_segments};
+use crate::export::analyzer::{
+    frame_to_sec, is_default_transform, plan_smart_segments, sec_to_frame,
+};
 use crate::export::ass_captions::{compile_ass_script, escape_ass_filter_path};
 use crate::export::graphics::{render_or_get_cached_graphic, RenderedGraphic};
 use crate::export::types::{
-    ExportClip, ExportColorGrade, ExportKeyframe, ExportRequest, ExportTextStyle, ExportTransform,
-    ExportViewportMask,
+    ExportClip, ExportColorGrade, ExportEffectConfig, ExportKeyframe, ExportRequest,
+    ExportTextStyle, ExportTransform, ExportViewportMask,
 };
 use crate::ffmpeg::{locator::silent_tokio_command, FfmpegBinaries, MediaInfo};
 use crate::system::fonts::resolve_ffmpeg_font_path;
@@ -17,6 +19,154 @@ use std::sync::Arc;
 use tauri::{AppHandle, Emitter};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::sync::Semaphore;
+
+pub type KeyframeIndex = HashMap<String, Vec<f64>>;
+
+pub fn format_fps_rational(fps: f64) -> String {
+    if (fps - 29.97).abs() < 0.01 {
+        return "30000/1001".to_string();
+    }
+    if (fps - 59.94).abs() < 0.01 {
+        return "60000/1001".to_string();
+    }
+    if (fps - 23.976).abs() < 0.01 {
+        return "24000/1001".to_string();
+    }
+    let rounded = fps.round();
+    if (fps - rounded).abs() < 1e-4 {
+        format!("{}", (rounded as u32).max(1))
+    } else {
+        format!("{fps:.6}")
+    }
+}
+
+/// Fast packet-header scan (no frame decoding!) to list all IDR keyframe PTS timestamps in a video.
+pub async fn probe_video_keyframes(ffprobe: &Path, video_path: &Path) -> Vec<f64> {
+    let out = silent_tokio_command(ffprobe, false)
+        .args([
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "packet=pts_time,flags",
+            "-of",
+            "csv=p=0",
+        ])
+        .arg(video_path)
+        .output()
+        .await;
+    let Ok(output) = out else {
+        return Vec::new();
+    };
+    if !output.status.success() {
+        return Vec::new();
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let mut kfs = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if let Some((pts_str, flags)) = trimmed.split_once(',') {
+            if flags.contains('K') {
+                if let Ok(pts) = pts_str.trim().parse::<f64>() {
+                    if pts.is_finite() && pts >= 0.0 {
+                        kfs.push(pts);
+                    }
+                }
+            }
+        }
+    }
+    kfs.sort_by(|a, b| a.total_cmp(b));
+    kfs.dedup_by(|a, b| (*a - *b).abs() < 1e-4);
+    kfs
+}
+
+/// Returns the exact number of video frames in `video_path` (reads MP4 header first, falls back to packet count).
+pub async fn probe_video_frame_count(ffprobe: &Path, video_path: &Path) -> Option<i64> {
+    let out = silent_tokio_command(ffprobe, false)
+        .args([
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "stream=nb_frames",
+            "-of",
+            "default=nw=1:nk=1",
+        ])
+        .arg(video_path)
+        .output()
+        .await
+        .ok()?;
+    if out.status.success() {
+        if let Ok(n) = String::from_utf8_lossy(&out.stdout).trim().parse::<i64>() {
+            if n > 0 {
+                return Some(n);
+            }
+        }
+    }
+    let out2 = silent_tokio_command(ffprobe, false)
+        .args([
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-count_packets",
+            "-show_entries",
+            "stream=nb_read_packets",
+            "-of",
+            "default=nw=1:nk=1",
+        ])
+        .arg(video_path)
+        .output()
+        .await
+        .ok()?;
+    if out2.status.success() {
+        if let Ok(n) = String::from_utf8_lossy(&out2.stdout).trim().parse::<i64>() {
+            if n > 0 {
+                return Some(n);
+            }
+        }
+    }
+    None
+}
+
+async fn collect_project_keyframes(
+    ffprobe: &Path,
+    req: &ExportRequest,
+    registry: &HashMap<String, MediaInfo>,
+) -> KeyframeIndex {
+    let mut paths: Vec<(String, PathBuf)> = Vec::new();
+    for clip in &req.clips {
+        if clip.kind != "video" {
+            continue;
+        }
+        let Some(ref mid) = clip.media_id else {
+            continue;
+        };
+        let Some(info) = registry.get(mid) else {
+            continue;
+        };
+        if is_audio_only_media(info) {
+            continue;
+        }
+        let key = info.path.to_lowercase();
+        if !paths.iter().any(|(k, _)| k == &key) {
+            let pb = PathBuf::from(&info.path);
+            if pb.is_file() {
+                paths.push((key, pb));
+            }
+        }
+    }
+    let mut index = HashMap::new();
+    for (key, pb) in paths {
+        let kfs = probe_video_keyframes(ffprobe, &pb).await;
+        if !kfs.is_empty() {
+            index.insert(key, kfs);
+        }
+    }
+    index
+}
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -56,6 +206,7 @@ pub enum InputMode {
 pub struct PreparedInput {
     pub path: PathBuf,
     pub seek_sec: f64,
+    pub seek_frame: i64,
     pub read_dur_sec: Option<f64>,
     pub use_hwaccel: bool,
     pub is_image: bool,
@@ -352,16 +503,38 @@ pub fn prepare_clip_inputs_ext(
     mode: InputMode,
     graphics_map: &HashMap<String, RenderedGraphic>,
 ) -> (Vec<PreparedInput>, HashMap<String, usize>) {
+    prepare_clip_inputs_with_keyframes(
+        req,
+        registry,
+        d3d11va_available,
+        mode,
+        graphics_map,
+        &HashMap::new(),
+    )
+}
+
+pub fn prepare_clip_inputs_with_keyframes(
+    req: &ExportRequest,
+    registry: &HashMap<String, MediaInfo>,
+    d3d11va_available: bool,
+    mode: InputMode,
+    graphics_map: &HashMap<String, RenderedGraphic>,
+    keyframe_index: &KeyframeIndex,
+) -> (Vec<PreparedInput>, HashMap<String, usize>) {
     // On Vega 6 (VCN 2.0, 512 MB UMA), CPU AVX2 decode into L2-cached yuv420p is 41%-112% faster
     // than D3D11VA readback (GPU->RAM nv12->yuv420p + VCN encode contention) for <=1440p clips.
     // Reserve D3D11VA hardware decode exclusively for 4K+ streams (max 2 per FFmpeg worker).
     const MAX_HWACCEL_INPUTS: usize = 2;
 
-    let range_start = req.range_start_sec.unwrap_or(0.0).max(0.0);
-    let range_end = req
-        .range_end_sec
-        .unwrap_or(req.total_duration_sec)
-        .max(range_start + 0.05);
+    let fps = req.fps.clamp(15.0, 120.0);
+    let range_start_f = sec_to_frame(req.range_start_sec.unwrap_or(0.0).max(0.0), fps).max(0);
+    let range_end_f = sec_to_frame(
+        req.range_end_sec.unwrap_or(req.total_duration_sec),
+        fps,
+    )
+    .max(range_start_f + 1);
+    let range_start = frame_to_sec(range_start_f, fps);
+    let range_end = frame_to_sec(range_end_f, fps);
     let track_map: HashMap<&str, _> = req.tracks.iter().map(|t| (t.id.as_str(), t)).collect();
     let any_audio_solo = req.tracks.iter().any(|t| t.solo);
 
@@ -373,9 +546,9 @@ pub fn prepare_clip_inputs_ext(
         if !matches!(clip.kind.as_str(), "video" | "audio" | "image" | "graphic") {
             continue;
         }
-        if clip.start_sec + clip.duration_sec <= range_start + 1e-4
-            || clip.start_sec >= range_end - 1e-4
-        {
+        let clip_start_f = sec_to_frame(clip.start_sec, fps);
+        let clip_end_f = sec_to_frame(clip.start_sec + clip.duration_sec, fps);
+        if clip_end_f <= range_start_f || clip_start_f >= range_end_f {
             continue;
         }
 
@@ -405,6 +578,7 @@ pub fn prepare_clip_inputs_ext(
                 inputs.push(PreparedInput {
                     path: rendered.png_path.clone(),
                     seek_sec: 0.0,
+                    seek_frame: 0,
                     read_dur_sec: None,
                     use_hwaccel: false,
                     is_image: true,
@@ -443,17 +617,56 @@ pub fn prepare_clip_inputs_ext(
         }
 
         let speed = clip.speed.clamp(0.25, 4.0);
-        let clip_start_in_range = (clip.start_sec - range_start).max(0.0);
-        let clip_end_in_range =
-            ((clip.start_sec + clip.duration_sec) - range_start).min(range_end - range_start);
-        let seg_dur = (clip_end_in_range - clip_start_in_range).max(0.02);
-        let trim_offset = (range_start - clip.start_sec).max(0.0) * speed;
+        let seg_start_f = (clip_start_f - range_start_f).max(0);
+        let seg_end_f = (clip_end_f - range_start_f).min(range_end_f - range_start_f);
+        let seg_frames = (seg_end_f - seg_start_f).max(1);
+        let seg_dur = frame_to_sec(seg_frames, fps);
+        let trim_frames = (range_start_f - clip_start_f).max(0);
+        let trim_offset = frame_to_sec(trim_frames, fps) * speed;
         let src_start = (clip.source_in_sec + trim_offset).max(0.0);
         let src_dur = seg_dur * speed;
+        let src_fps = if info.fps > 1.0 { info.fps } else { fps };
+        let target_src_frame = sec_to_frame(src_start, src_fps).max(0);
 
         let path_lc = info.path.to_lowercase();
-        let seek_val = if is_image { 0.0 } else { src_start };
-        let read_dur = if is_image { None } else { Some(src_dur + 0.25) };
+        let (seek_val, seek_frame) = if is_image {
+            (0.0, 0)
+        } else if !audio_only && mode != InputMode::AudioOnly && target_src_frame > 0 {
+            // Keyframe-backed seek: seek to preceding IDR keyframe and decode-discard to exact target_src_frame!
+            if let Some(kfs) = keyframe_index.get(&path_lc) {
+                let target_sec = frame_to_sec(target_src_frame, src_fps);
+                let prev_kf = kfs
+                    .iter()
+                    .copied()
+                    .filter(|&kf| kf <= target_sec + 1e-4)
+                    .last()
+                    .unwrap_or(0.0);
+                let kf_f = sec_to_frame(prev_kf, src_fps).max(0);
+                if target_src_frame - kf_f <= (src_fps * 12.0).round() as i64 {
+                    (prev_kf, kf_f)
+                } else {
+                    (target_sec, target_src_frame)
+                }
+            } else {
+                (frame_to_sec(target_src_frame, src_fps), target_src_frame)
+            }
+        } else {
+            (src_start, target_src_frame)
+        };
+
+        let preroll_sec = if !is_image && !audio_only {
+            frame_to_sec((target_src_frame - seek_frame).max(0), src_fps)
+        } else {
+            0.0
+        };
+        // Generous read window (+2.0s) or read cleanly to EOF near tail so trailing B-frames / blackout frames are never clipped!
+        let read_dur = if is_image {
+            None
+        } else if info.duration_sec > 0.1 && seek_val + preroll_sec + src_dur + 2.0 >= info.duration_sec {
+            None
+        } else {
+            Some(preroll_sec + src_dur + 2.0)
+        };
 
         // Deduplicate static images and shared-window video streams (e.g. split-screen V1 + V2!)
         if mode != InputMode::AudioOnly {
@@ -466,23 +679,21 @@ pub fn prepare_clip_inputs_ext(
                     continue;
                 }
             } else if !audio_only {
-                // Share single D3D11VA decode when two video clips read the exact same file & seek window
                 let existing = inputs.iter().position(|i| {
                     !i.is_image
                         && i.path.to_string_lossy().to_lowercase() == path_lc
-                        && (i.seek_sec - seek_val).abs() <= 0.005
-                        && match (i.read_dur_sec, read_dur) {
-                            (Some(d1), Some(d2)) => (d1 - d2).abs() <= 0.08,
-                            _ => false,
-                        }
+                        && i.seek_frame == seek_frame
+                        && (i.seek_sec - seek_val).abs() <= 0.002
                 });
                 if let Some(existing_idx) = existing {
-                    if let (Some(cur_d), Some(new_d)) =
-                        (inputs[existing_idx].read_dur_sec, read_dur)
-                    {
-                        if new_d > cur_d {
+                    match (inputs[existing_idx].read_dur_sec, read_dur) {
+                        (Some(cur_d), Some(new_d)) if new_d > cur_d => {
                             inputs[existing_idx].read_dur_sec = Some(new_d);
                         }
+                        (Some(_), None) => {
+                            inputs[existing_idx].read_dur_sec = None;
+                        }
+                        _ => {}
                     }
                     clip_input_map.insert(clip.id.clone(), existing_idx);
                     continue;
@@ -505,6 +716,7 @@ pub fn prepare_clip_inputs_ext(
         inputs.push(PreparedInput {
             path: PathBuf::from(&info.path),
             seek_sec: seek_val,
+            seek_frame,
             read_dur_sec: read_dur,
             use_hwaccel: want_hw,
             is_image,
@@ -512,6 +724,7 @@ pub fn prepare_clip_inputs_ext(
         clip_input_map.insert(clip.id.clone(), idx);
     }
 
+    let _ = (range_start, range_end);
     (inputs, clip_input_map)
 }
 
@@ -647,6 +860,240 @@ pub fn compile_filter_complex(
     )
 }
 
+#[derive(Debug, Clone)]
+struct ResolvedFxWindow {
+    start_frame: i64,
+    end_frame: i64,
+    config: ExportEffectConfig,
+}
+
+fn collect_fx_windows(
+    req: &ExportRequest,
+    track_map: &HashMap<&str, &crate::export::types::ExportTrack>,
+    range_start_f: i64,
+    range_end_f: i64,
+    fps: f64,
+) -> (Vec<ResolvedFxWindow>, Vec<ResolvedFxWindow>) {
+    let mut v1_fx = Vec::new();
+    let mut master_fx = Vec::new();
+
+    let mut push_fx = |start_sec: f64, dur_sec: f64, cfg: ExportEffectConfig| {
+        let abs_s = sec_to_frame(start_sec, fps);
+        let abs_e = sec_to_frame(start_sec + dur_sec, fps).max(abs_s + 1);
+        let s = (abs_s - range_start_f).max(0);
+        let e = (abs_e - range_start_f).min(range_end_f - range_start_f);
+        if e <= s {
+            return;
+        }
+        let is_master = cfg.scope.as_deref() == Some("master")
+            || cfg.target_track_id.as_deref() == Some("all");
+        let win = ResolvedFxWindow {
+            start_frame: s,
+            end_frame: e,
+            config: cfg,
+        };
+        if is_master {
+            master_fx.push(win);
+        } else {
+            v1_fx.push(win);
+        }
+    };
+
+    for clip in &req.clips {
+        if track_map
+            .get(clip.track_id.as_str())
+            .map(|t| t.hidden)
+            .unwrap_or(false)
+        {
+            continue;
+        }
+        if clip.kind == "effect" {
+            if let Some(ref cfg) = clip.effect {
+                push_fx(clip.start_sec, clip.duration_sec, cfg.clone());
+            }
+        }
+        for inline in &clip.effects {
+            push_fx(
+                clip.start_sec + inline.start_sec,
+                inline.duration_sec,
+                inline.effect.clone(),
+            );
+        }
+    }
+
+    v1_fx.sort_by_key(|w| (w.start_frame, w.end_frame));
+    master_fx.sort_by_key(|w| (w.start_frame, w.end_frame));
+    (v1_fx, master_fx)
+}
+
+/// Builds the FFmpeg filter chain for a single localized FX window of `fx_frames` frames.
+fn build_fx_preset_filters(
+    cfg: &ExportEffectConfig,
+    fx_frames: i64,
+    w: u32,
+    h: u32,
+    fps: f64,
+) -> Vec<String> {
+    let f_den = (fx_frames - 1).max(1) as f64;
+    let intensity = cfg.intensity.clamp(0.0, 1.0);
+    let punch_scale = cfg.punch_scale.clamp(1.0, 2.0);
+    let p_in = format!("min(1,max(0,n/({:.4})))", (f_den * 0.35).max(1.0));
+    let p_out = format!(
+        "min(1,max(0,(n-{:.4})/({:.4})))",
+        f_den * 0.35,
+        (f_den * 0.65).max(1.0)
+    );
+    let ease_in = match cfg.easing.as_str() {
+        "easeOut" => format!("(1-pow(1-{p_in},3))"),
+        "easeInOut" => format!("(3*pow({p_in},2)-2*pow({p_in},3))"),
+        "easeOutBack" => format!("(1+2.70158*pow({p_in}-1,3)+1.70158*pow({p_in}-1,2))"),
+        _ => p_in.clone(),
+    };
+    let env = format!("if(lt(n,{:.4}),{ease_in},(1-pow({p_out},2)))", f_den * 0.35);
+
+    match cfg.effect_type.as_str() {
+        "hard-blackout" => vec!["lutyuv=y=16:u=128:v=128".to_string()],
+        "punch-zoom" => {
+            let delta = (punch_scale - 1.0).max(0.01);
+            let z_expr = format!("max(1.0,1.0+{delta:.4}*({env}))");
+            vec![format!(
+                "scale=w='max({w},trunc({w}*({z_expr})/2)*2)':h='max({h},trunc({h}*({z_expr})/2)*2)':eval=frame:flags=fast_bilinear,crop={w}:{h}:'(iw-{w})/2':'(ih-{h})/2',setsar=1"
+            )]
+        }
+        "impact-burst" => {
+            let amp = (intensity * (w as f64) * 0.024).clamp(2.0, 48.0);
+            let shake_floor = 1.0 + (2.25 * amp / (w.min(h) as f64)).clamp(0.01, 0.16);
+            let target_z = punch_scale.max(shake_floor);
+            let delta = (target_z - 1.0).max(0.01);
+            let z_expr = format!("max({shake_floor:.4},1.0+{delta:.4}*({env}))");
+            let lt = format!("(n/{fps:.4})");
+            let dx = format!("exp(-({lt})*11.5)*sin(({lt})*118)*cos(({lt})*79)*{amp:.2}");
+            let dy = format!("exp(-({lt})*11.5)*cos(({lt})*131)*sin(({lt})*83)*{amp:.2}");
+            vec![format!(
+                "scale=w='max({w},trunc({w}*({z_expr})/2)*2)':h='max({h},trunc({h}*({z_expr})/2)*2)':eval=frame:flags=fast_bilinear,crop={w}:{h}:'clip((iw-{w})/2+({dx}),0,iw-{w})':'clip((ih-{h})/2+({dy}),0,ih-{h})',setsar=1"
+            )]
+        }
+        "rgb-glitch" => {
+            let shift = ((intensity * 26.0).round() as i32).clamp(4, 36);
+            let vshift = (shift / 3).max(1);
+            let bar1_h = ((h as f64 * 0.018).round() as u32).clamp(6, 42);
+            let bar2_h = ((h as f64 * 0.010).round() as u32).clamp(4, 24);
+            let alpha = (0.18 + intensity * 0.25).clamp(0.12, 0.45);
+            vec![
+                format!("format=rgba,rgbashift=rh={shift}:bh={}:rv={vshift}:edge=wrap,format=yuv420p", -shift),
+                format!("drawbox=x=0:y='mod(floor(t*{fps:.3})*173+41,{h})':w={w}:h={bar1_h}:color=0x22D3EE@{alpha:.2}:t=fill"),
+                format!("drawbox=x=0:y='mod(floor(t*{fps:.3})*257+193,{h})':w={w}:h={bar2_h}:color=0xFF3366@{alpha:.2}:t=fill"),
+            ]
+        }
+        "vhs-scanline" => {
+            let shift = ((intensity * 8.0).round() as i32).clamp(2, 12);
+            let noise_amt = ((intensity * 16.0).round() as u32).clamp(4, 22);
+            let grid_a = (0.20 + intensity * 0.25).clamp(0.15, 0.50);
+            vec![
+                format!("chromashift=cbh={shift}:crh={}", -shift),
+                format!("drawgrid=w=0:h=4:t=1:c=black@{grid_a:.2}"),
+                format!("noise=alls={noise_amt}:allf=t"),
+            ]
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// Applies non-destructive FX windows onto `[current_v]` using exact integer-frame segment splitting
+/// so untouched frames pass through at zero extra CPU cost and frame counts remain bit-exact!
+#[allow(clippy::too_many_arguments)]
+fn apply_fx_windows_to_stream(
+    lines: &mut Vec<String>,
+    current_v: &mut String,
+    v_stage: &mut usize,
+    windows: &[ResolvedFxWindow],
+    total_frames: i64,
+    w: u32,
+    h: u32,
+    fps: f64,
+    fps_rat: &str,
+    tag: &str,
+) {
+    if windows.is_empty() || total_frames <= 0 {
+        return;
+    }
+
+    for (fi, fx) in windows.iter().enumerate() {
+        let s = fx.start_frame.clamp(0, total_frames);
+        let e = fx.end_frame.clamp(s, total_frames);
+        if e <= s {
+            continue;
+        }
+        let fx_frames = e - s;
+        let filters = build_fx_preset_filters(&fx.config, fx_frames, w, h, fps);
+        if filters.is_empty() {
+            continue;
+        }
+
+        // Fast zero-split path for pure YUV hard-blackout
+        if fx.config.effect_type == "hard-blackout" {
+            let next_v = format!("vbase{}", *v_stage + 1);
+            *v_stage += 1;
+            lines.push(format!(
+                "[{current_v}]lutyuv=y=16:u=128:v=128:enable='between(n,{s},{})'[{next_v}]",
+                e - 1
+            ));
+            *current_v = next_v;
+            continue;
+        }
+
+        let next_v = format!("vbase{}", *v_stage + 1);
+        *v_stage += 1;
+        let prefix = format!("fx_{tag}_{fi}");
+        let mut split_pads: Vec<String> = Vec::new();
+        let mut concat_pads: Vec<String> = Vec::new();
+
+        if s > 0 {
+            split_pads.push(format!("[{prefix}_pre_in]"));
+            concat_pads.push(format!("[{prefix}_pre_out]"));
+        }
+        split_pads.push(format!("[{prefix}_mid_in]"));
+        concat_pads.push(format!("[{prefix}_mid_out]"));
+        if e < total_frames {
+            split_pads.push(format!("[{prefix}_post_in]"));
+            concat_pads.push(format!("[{prefix}_post_out]"));
+        }
+
+        if split_pads.len() == 1 {
+            lines.push(format!(
+                "[{current_v}]{},setpts=N/({fps_rat}*TB)[{next_v}]",
+                filters.join(",")
+            ));
+        } else {
+            lines.push(format!(
+                "[{current_v}]split={}{}",
+                split_pads.len(),
+                split_pads.join("")
+            ));
+            if s > 0 {
+                lines.push(format!(
+                    "[{prefix}_pre_in]trim=start_frame=0:end_frame={s},setpts=PTS-STARTPTS[{prefix}_pre_out]"
+                ));
+            }
+            lines.push(format!(
+                "[{prefix}_mid_in]trim=start_frame={s}:end_frame={e},setpts=PTS-STARTPTS,{},setpts=PTS-STARTPTS[{prefix}_mid_out]",
+                filters.join(",")
+            ));
+            if e < total_frames {
+                lines.push(format!(
+                    "[{prefix}_post_in]trim=start_frame={e}:end_frame={total_frames},setpts=PTS-STARTPTS[{prefix}_post_out]"
+                ));
+            }
+            lines.push(format!(
+                "{}concat=n={}:v=1:a=0,setpts=N/({fps_rat}*TB)[{next_v}]",
+                concat_pads.join(""),
+                concat_pads.len()
+            ));
+        }
+        *current_v = next_v;
+    }
+}
+
 pub fn compile_filter_complex_with_graphics(
     req: &ExportRequest,
     inputs: &[PreparedInput],
@@ -659,15 +1106,22 @@ pub fn compile_filter_complex_with_graphics(
     let w = (req.width.max(320) / 2) * 2;
     let h = (req.height.max(180) / 2) * 2;
     let fps = req.fps.clamp(15.0, 120.0);
-    let range_start = req.range_start_sec.unwrap_or(0.0).max(0.0);
-    let range_end = req
-        .range_end_sec
-        .unwrap_or(req.total_duration_sec)
-        .max(range_start + 0.05);
-    let total_dur = (range_end - range_start).max(0.05);
+    let fps_rat = format_fps_rational(fps);
+    let range_start_f = sec_to_frame(req.range_start_sec.unwrap_or(0.0).max(0.0), fps).max(0);
+    let range_end_f = sec_to_frame(
+        req.range_end_sec.unwrap_or(req.total_duration_sec),
+        fps,
+    )
+    .max(range_start_f + 1);
+    let total_frames = (range_end_f - range_start_f).max(1);
+    let range_start = frame_to_sec(range_start_f, fps);
+    let range_end = frame_to_sec(range_end_f, fps);
+    let total_dur = frame_to_sec(total_frames, fps);
 
     let track_map: HashMap<&str, _> = req.tracks.iter().map(|t| (t.id.as_str(), t)).collect();
     let any_audio_solo = req.tracks.iter().any(|t| t.solo);
+    let (v1_fx_windows, master_fx_windows) =
+        collect_fx_windows(req, &track_map, range_start_f, range_end_f, fps);
 
     let mut visual_clips: Vec<&ExportClip> = req
         .clips
@@ -685,7 +1139,11 @@ pub fn compile_filter_complex_with_graphics(
             }
         })
         .filter(|c| !track_map.get(c.track_id.as_str()).map(|t| t.hidden).unwrap_or(false))
-        .filter(|c| c.start_sec + c.duration_sec > range_start + 1e-4 && c.start_sec < range_end - 1e-4)
+        .filter(|c| {
+            let cs = sec_to_frame(c.start_sec, fps);
+            let ce = sec_to_frame(c.start_sec + c.duration_sec, fps);
+            ce > range_start_f && cs < range_end_f
+        })
         .collect();
 
     visual_clips.sort_by(|a, b| {
@@ -741,8 +1199,8 @@ pub fn compile_filter_complex_with_graphics(
         && (visual_clips[0].mask.shape.is_empty() || visual_clips[0].mask.shape == "none")
         && (visual_clips[0].transform.blend_mode.is_empty()
             || visual_clips[0].transform.blend_mode == "normal")
-        && visual_clips[0].start_sec <= range_start + 0.02
-        && (visual_clips[0].start_sec + visual_clips[0].duration_sec) >= range_end - 0.02
+        && sec_to_frame(visual_clips[0].start_sec, fps) <= range_start_f
+        && sec_to_frame(visual_clips[0].start_sec + visual_clips[0].duration_sec, fps) >= range_end_f
     {
         let clip = visual_clips[0];
         let info = clip.media_id.as_ref().and_then(|id| registry.get(id));
@@ -763,13 +1221,38 @@ pub fn compile_filter_complex_with_graphics(
         let speed = clip.speed.clamp(0.25, 4.0);
         let src_dur = total_dur * speed;
         let info = clip.media_id.as_ref().and_then(|id| registry.get(id));
+        let src_fps = info.map(|m| if m.fps > 1.0 { m.fps } else { fps }).unwrap_or(fps);
+        let clip_start_f = sec_to_frame(clip.start_sec, fps);
+        let trim_frames = (range_start_f - clip_start_f).max(0);
+        let target_src_sec = clip.source_in_sec + frame_to_sec(trim_frames, fps) * speed;
+        let target_src_frame = sec_to_frame(target_src_sec, src_fps).max(0);
+        let inp_seek_frame = inputs
+            .get(in_idx)
+            .map(|i| i.seek_frame)
+            .unwrap_or(target_src_frame);
+        let discard_frames = (target_src_frame - inp_seek_frame).max(0);
 
-        let mut chain = vec![format!(
-            "[{in_idx}:v]trim=start=0:duration={src_dur:.4},setpts=(PTS-STARTPTS)/{speed:.4}"
-        )];
-        if speed > 1.01 {
-            chain.push(format!("fps={fps:.3}"));
-        }
+        let mut chain = if (speed - 1.0).abs() < 1e-4 && (src_fps - fps).abs() < 0.05 {
+            vec![format!(
+                "[{in_idx}:v]fps={fps_rat}:start_time=0,trim=start_frame={discard_frames}:end_frame={},setpts=N/({fps_rat}*TB)",
+                discard_frames + total_frames
+            )]
+        } else if discard_frames > 0 {
+            let src_fps_rat = format_fps_rational(src_fps);
+            let needed_src_frames = ((src_dur * src_fps).ceil() as i64).max(1) + 2;
+            vec![format!(
+                "[{in_idx}:v]fps={src_fps_rat}:start_time=0,trim=start_frame={discard_frames}:end_frame={},setpts=(PTS-STARTPTS)/{speed:.6},fps={fps_rat},trim=start_frame=0:end_frame={total_frames},setpts=N/({fps_rat}*TB)",
+                discard_frames + needed_src_frames
+            )]
+        } else {
+            let mut v = vec![format!(
+                "[{in_idx}:v]trim=start=0:duration={src_dur:.6},setpts=(PTS-STARTPTS)/{speed:.6}"
+            )];
+            if speed > 1.01 {
+                v.push(format!("fps={fps_rat}"));
+            }
+            v
+        };
 
         if let Some(rc) = precrop_opt {
             chain.push(format!("crop=w={}:h={}:x={}:y={}", rc.w, rc.h, rc.x, rc.y));
@@ -908,32 +1391,85 @@ pub fn compile_filter_complex_with_graphics(
             if !pre_scale_smaller {
                 append_non_zoom_transitions(&mut chain, clip, total_dur, false);
             }
-            chain.push(format!("fps={fps:.3}[vbase0]"));
+            chain.push(format!(
+                "fps={fps_rat},trim=start_frame=0:end_frame={total_frames},setpts=N/({fps_rat}*TB)[vbase0]"
+            ));
             lines.push(chain.join(","));
         }
         current_v = "vbase0".to_string();
+        // Apply non-destructive V1 FX track windows strictly to V1
+        apply_fx_windows_to_stream(
+            &mut lines,
+            &mut current_v,
+            &mut v_stage,
+            &v1_fx_windows,
+            total_frames,
+            w,
+            h,
+            fps,
+            &fps_rat,
+            "v1",
+        );
     } else {
         // Multi-track / PiP / Keyframed / ChromaKey / BlendMode canvas in native YUV420p
+        // Strict integer-frame CFR canvas so 0.0ms drift occurs across 40s-600s timelines!
         lines.push(format!(
-            "color=c=black:s={w}x{h}:r={fps:.3}:d={total_dur:.4},format=yuv420p[vbase0]"
+            "color=c=black:s={w}x{h}:r={fps_rat}:d={:.4},trim=start_frame=0:end_frame={total_frames},setpts=N/({fps_rat}*TB),format=yuv420p[vbase0]",
+            total_dur + 0.5
         ));
         current_v = "vbase0".to_string();
 
+        let mut v1_fx_applied = false;
         for (idx, clip) in visual_clips.iter().enumerate() {
+            let clip_order = track_map
+                .get(clip.track_id.as_str())
+                .map(|t| t.order)
+                .unwrap_or(0);
+            // Strict Track Transform Isolation (Phase 2.2):
+            // Apply V1 FX windows strictly AFTER all base clips (order <= 0) and BEFORE any V2/V3 overlays (order > 0)!
+            if !v1_fx_applied && clip_order > 0 {
+                apply_fx_windows_to_stream(
+                    &mut lines,
+                    &mut current_v,
+                    &mut v_stage,
+                    &v1_fx_windows,
+                    total_frames,
+                    w,
+                    h,
+                    fps,
+                    &fps_rat,
+                    "v1",
+                );
+                v1_fx_applied = true;
+            }
             let Some(&in_idx) = clip_input_map.get(&clip.id) else {
                 continue;
             };
             let src_pad = next_video_pad(in_idx);
             let speed = clip.speed.clamp(0.25, 4.0);
-            let clip_start_in_range = (clip.start_sec - range_start).max(0.0);
-            let clip_end_in_range =
-                ((clip.start_sec + clip.duration_sec) - range_start).min(total_dur);
-            let seg_dur = (clip_end_in_range - clip_start_in_range).max(0.02);
-            let clip_trim_in = (range_start - clip.start_sec).max(0.0);
+            let clip_abs_start_f = sec_to_frame(clip.start_sec, fps);
+            let clip_abs_end_f = sec_to_frame(clip.start_sec + clip.duration_sec, fps);
+            let seg_start_f = (clip_abs_start_f - range_start_f).clamp(0, total_frames);
+            let seg_end_f = (clip_abs_end_f - range_start_f).clamp(seg_start_f, total_frames);
+            let seg_frames = (seg_end_f - seg_start_f).max(1);
+            let seg_end_incl_f = (seg_end_f - 1).max(seg_start_f);
+            let clip_start_in_range = frame_to_sec(seg_start_f, fps);
+            let clip_end_in_range = frame_to_sec(seg_end_f, fps);
+            let seg_dur = frame_to_sec(seg_frames, fps);
+            let clip_trim_frames = (range_start_f - clip_abs_start_f).max(0);
+            let clip_trim_in = frame_to_sec(clip_trim_frames, fps);
             let src_dur = seg_dur * speed;
             let info = clip.media_id.as_ref().and_then(|id| registry.get(id));
             let rendered_gfx = graphics_map.get(&clip.id);
             let is_static_source = clip.kind == "image" || clip.kind == "graphic";
+            let src_fps = info.map(|m| if m.fps > 1.0 { m.fps } else { fps }).unwrap_or(fps);
+            let target_src_sec = clip.source_in_sec + clip_trim_in * speed;
+            let target_src_frame = sec_to_frame(target_src_sec, src_fps).max(0);
+            let inp_seek_frame = inputs
+                .get(in_idx)
+                .map(|i| i.seek_frame)
+                .unwrap_or(target_src_frame);
+            let discard_frames = (target_src_frame - inp_seek_frame).max(0);
 
             let local_t_var = if clip_trim_in > 1e-4 {
                 format!("(t+{clip_trim_in:.4})")
@@ -1225,12 +1761,22 @@ pub fn compile_filter_complex_with_graphics(
                 let mut zchain: Vec<String> = Vec::new();
                 if is_static_source {
                     zchain.push(format!("{src_pad}trim=start_frame=0:end_frame=1,setpts=PTS-STARTPTS"));
+                } else if (speed - 1.0).abs() < 1e-4 && (src_fps - fps).abs() < 0.05 {
+                    zchain.push(format!(
+                        "{src_pad}fps={fps_rat}:start_time=0,trim=start_frame={discard_frames}:end_frame={},setpts=N/({fps_rat}*TB)",
+                        discard_frames + seg_frames
+                    ));
+                } else if discard_frames > 0 {
+                    let src_fps_rat = format_fps_rational(src_fps);
+                    let needed_src_frames = ((src_dur * src_fps).ceil() as i64).max(1) + 2;
+                    zchain.push(format!(
+                        "{src_pad}fps={src_fps_rat}:start_time=0,trim=start_frame={discard_frames}:end_frame={},setpts=(PTS-STARTPTS)/{speed:.6},fps={fps_rat},trim=start_frame=0:end_frame={seg_frames},setpts=N/({fps_rat}*TB)",
+                        discard_frames + needed_src_frames
+                    ));
                 } else {
                     zchain.push(format!(
-                        "{src_pad}trim=start=0:duration={src_dur:.4},setpts=(PTS-STARTPTS)/{speed:.4}"
+                        "{src_pad}trim=start=0:duration={src_dur:.6},setpts=(PTS-STARTPTS)/{speed:.6},fps={fps_rat},trim=start_frame=0:end_frame={seg_frames},setpts=N/({fps_rat}*TB)"
                     ));
-                    // Always normalize input frame cadence to target fps so zoompan d=1 stays 100% realtime
-                    zchain.push(format!("fps={fps:.3}"));
                 }
                 if let Some((cw_u, ch_u, cx_u, cy_u)) = zp.src_crop {
                     zchain.push(format!("crop=w={cw_u}:h={ch_u}:x={cx_u}:y={cy_u}"));
@@ -1271,12 +1817,12 @@ pub fn compile_filter_complex_with_graphics(
                 };
 
                 let zp_d = if is_static_source {
-                    ((seg_dur * fps).round() as u32).max(1)
+                    (seg_frames as u32).max(1)
                 } else {
                     1
                 };
                 zchain.push(format!(
-                    "zoompan=z='{z_expr}':x='{zp_x}':y='{zp_y}':d={zp_d}:s={}x{}:fps={fps:.3},setsar=1,setpts=PTS+{clip_start_in_range:.4}/TB[vc{idx}]",
+                    "zoompan=z='{z_expr}':x='{zp_x}':y='{zp_y}':d={zp_d}:s={}x{}:fps={fps_rat},setsar=1,trim=start_frame=0:end_frame={seg_frames},setpts=(N+{seg_start_f})/({fps_rat}*TB)[vc{idx}]",
                     zp.out_w, zp.out_h
                 ));
                 lines.push(zchain.join(","));
@@ -1284,7 +1830,7 @@ pub fn compile_filter_complex_with_graphics(
                 let next_v = format!("vbase{}", v_stage + 1);
                 v_stage += 1;
                 lines.push(format!(
-                    "[{current_v}][vc{idx}]overlay=x={}:y={}:format=yuv420:eval=init:enable='between(t,{clip_start_in_range:.4},{clip_end_in_range:.4})':eof_action=pass[{next_v}]",
+                    "[{current_v}][vc{idx}]overlay=x={}:y={}:format=yuv420:eval=init:enable='between(n,{seg_start_f},{seg_end_incl_f})':eof_action=pass[{next_v}]",
                     zp.dst_x, zp.dst_y
                 ));
                 current_v = next_v;
@@ -1399,17 +1945,25 @@ pub fn compile_filter_complex_with_graphics(
                     chain.push(format!("{src_pad}trim=start_frame=0:end_frame=1,setpts=PTS-STARTPTS"));
                 } else {
                     chain.push(format!(
-                        "{src_pad}loop=loop=-1:size=1:start=0,fps={fps:.3},trim=duration={seg_dur:.4},setpts=PTS-STARTPTS"
+                        "{src_pad}loop=loop=-1:size=1:start=0,fps={fps_rat},trim=start_frame=0:end_frame={seg_frames},setpts=N/({fps_rat}*TB)"
                     ));
                 }
+            } else if (speed - 1.0).abs() < 1e-4 && (src_fps - fps).abs() < 0.05 {
+                chain.push(format!(
+                    "{src_pad}fps={fps_rat}:start_time=0,trim=start_frame={discard_frames}:end_frame={},setpts=N/({fps_rat}*TB)",
+                    discard_frames + seg_frames
+                ));
+            } else if discard_frames > 0 {
+                let src_fps_rat = format_fps_rational(src_fps);
+                let needed_src_frames = ((src_dur * src_fps).ceil() as i64).max(1) + 2;
+                chain.push(format!(
+                    "{src_pad}fps={src_fps_rat}:start_time=0,trim=start_frame={discard_frames}:end_frame={},setpts=(PTS-STARTPTS)/{speed:.6},fps={fps_rat},trim=start_frame=0:end_frame={seg_frames},setpts=N/({fps_rat}*TB)",
+                    discard_frames + needed_src_frames
+                ));
             } else {
                 chain.push(format!(
-                    "{src_pad}trim=start=0:duration={src_dur:.4},setpts=(PTS-STARTPTS)/{speed:.4}"
+                    "{src_pad}trim=start=0:duration={src_dur:.6},setpts=(PTS-STARTPTS)/{speed:.6},fps={fps_rat},trim=start_frame=0:end_frame={seg_frames},setpts=N/({fps_rat}*TB)"
                 ));
-                // Drop excess fast-motion frames BEFORE heavy filters (cuts 2x+ speed CPU cost in half!)
-                if speed > 1.01 {
-                    chain.push(format!("fps={fps:.3}"));
-                }
             }
 
             if want_blur_bg {
@@ -1693,10 +2247,10 @@ pub fn compile_filter_complex_with_graphics(
                 }
             }
 
-            // Now expand pre-transformed static image/graphic (1 frame -> seg_dur @ fps) AFTER heavy static FX!
+            // Now expand pre-transformed static image/graphic (1 frame -> seg_frames @ fps) AFTER heavy static FX!
             if pre_loop_static {
                 chain.push(format!(
-                    "loop=loop=-1:size=1:start=0,fps={fps:.3},trim=duration={seg_dur:.4},setpts=PTS-STARTPTS"
+                    "loop=loop=-1:size=1:start=0,fps={fps_rat},trim=start_frame=0:end_frame={seg_frames},setpts=N/({fps_rat}*TB)"
                 ));
             }
 
@@ -1729,13 +2283,14 @@ pub fn compile_filter_complex_with_graphics(
                 chain.push(format!("null[vc_pre{idx}]"));
                 lines.push(chain.join(","));
                 lines.push(format!(
-                    "{bg_fmt}:s={mw}x{mh}:r={fps:.3}:d={seg_dur:.4},format={pix}[vpbg{idx}]"
+                    "{bg_fmt}:s={mw}x{mh}:r={fps_rat}:d={:.4},trim=start_frame=0:end_frame={seg_frames},setpts=N/({fps_rat}*TB),format={pix}[vpbg{idx}]",
+                    seg_dur + 0.5
                 ));
                 lines.push(format!(
-                    "[vpbg{idx}][vc_pre{idx}]overlay=x='({sub_ox})-({mx})':y='({sub_oy})-({my})':format={ov_fmt}:shortest=1,setpts=PTS+{clip_start_in_range:.4}/TB[vc{idx}]"
+                    "[vpbg{idx}][vc_pre{idx}]overlay=x='({sub_ox})-({mx})':y='({sub_oy})-({my})':format={ov_fmt}:shortest=1,setpts=(N+{seg_start_f})/({fps_rat}*TB)[vc{idx}]"
                 ));
                 lines.push(format!(
-                    "[{current_v}][vc{idx}]overlay=x={mx}:y={my}:format={ov_fmt}:eval=init:enable='between(t,{clip_start_in_range:.4},{clip_end_in_range:.4})':eof_action=pass[{next_v}]"
+                    "[{current_v}][vc{idx}]overlay=x={mx}:y={my}:format={ov_fmt}:eval=init:enable='between(n,{seg_start_f},{seg_end_incl_f})':eof_action=pass[{next_v}]"
                 ));
             } else {
                 let ox_final = make_shake_expr(&ox_expr, &overlay_t_var, false);
@@ -1756,23 +2311,52 @@ pub fn compile_filter_complex_with_graphics(
                     };
                     let op = clip.transform.opacity.clamp(0.0, 1.0);
                     chain.push(format!(
-                        "scale={w}:{h}:force_original_aspect_ratio=decrease:flags=fast_bilinear,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:black,format=yuv420p,setpts=PTS+{clip_start_in_range:.4}/TB[vc{idx}]"
+                        "scale={w}:{h}:force_original_aspect_ratio=decrease:flags=fast_bilinear,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:black,format=yuv420p,setpts=(N+{seg_start_f})/({fps_rat}*TB)[vc{idx}]"
                     ));
                     lines.push(chain.join(","));
                     lines.push(format!(
-                        "[{current_v}][vc{idx}]blend=all_mode={mode_str}:all_opacity={op:.3}:enable='between(t,{clip_start_in_range:.4},{clip_end_in_range:.4})'[{next_v}]"
+                        "[{current_v}][vc{idx}]blend=all_mode={mode_str}:all_opacity={op:.3}:enable='between(n,{seg_start_f},{seg_end_incl_f})'[{next_v}]"
                     ));
                 } else {
-                    chain.push(format!("setpts=PTS+{clip_start_in_range:.4}/TB[vc{idx}]"));
+                    chain.push(format!("setpts=(N+{seg_start_f})/({fps_rat}*TB)[vc{idx}]"));
                     lines.push(chain.join(","));
                     lines.push(format!(
-                        "[{current_v}][vc{idx}]overlay=x='{ox_final}':y='{oy_final}':format={ov_fmt}{ov_eval}:enable='between(t,{clip_start_in_range:.4},{clip_end_in_range:.4})':eof_action=pass[{next_v}]"
+                        "[{current_v}][vc{idx}]overlay=x='{ox_final}':y='{oy_final}':format={ov_fmt}{ov_eval}:enable='between(n,{seg_start_f},{seg_end_incl_f})':eof_action=pass[{next_v}]"
                     ));
                 }
             }
             current_v = next_v;
         }
+
+        if !v1_fx_applied {
+            apply_fx_windows_to_stream(
+                &mut lines,
+                &mut current_v,
+                &mut v_stage,
+                &v1_fx_windows,
+                total_frames,
+                w,
+                h,
+                fps,
+                &fps_rat,
+                "v1",
+            );
+        }
     }
+
+    // Apply any explicit master-scope FX windows (scope: "master") after V2/V3 compositing
+    apply_fx_windows_to_stream(
+        &mut lines,
+        &mut current_v,
+        &mut v_stage,
+        &master_fx_windows,
+        total_frames,
+        w,
+        h,
+        fps,
+        &fps_rat,
+        "master",
+    );
 
     // Adjustment Layers: apply color grade / LUT directly onto composited `[current_v]` with `enable='between(t,...)'`!
     let adj_clips: Vec<&ExportClip> = req
@@ -1886,16 +2470,18 @@ pub fn compile_filter_complex_with_graphics(
         }
     }
 
+    // Stamp full Broadcast BT.709 TV-range frame properties before encode
+    let bt709_tail = "setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709,format=nv12";
     if !text_filters.is_empty() {
         let next_v = format!("vbase{}", v_stage + 1);
         lines.push(format!(
-            "[{current_v}]{},format=nv12[{next_v}]",
+            "[{current_v}]{},{bt709_tail}[{next_v}]",
             text_filters.join(",")
         ));
         current_v = next_v;
     } else {
         let next_v = format!("vbase{}", v_stage + 1);
-        lines.push(format!("[{current_v}]format=nv12[{next_v}]"));
+        lines.push(format!("[{current_v}]{bt709_tail}[{next_v}]"));
         current_v = next_v;
     }
     lines.push(format!("[{current_v}]null[vout]"));
@@ -2164,15 +2750,25 @@ fn compile_audio_filter_lines(
     }
 
     lines.push(format!(
-        "anullsrc=r=48000:cl=stereo,atrim=duration={total_dur:.4}[asil]"
+        "anullsrc=r=48000:cl=stereo,atrim=duration={total_dur:.6}[asil]"
     ));
     let mut all_in = vec!["[asil]".to_string()];
     all_in.extend(audio_labels);
     let n = all_in.len();
-    lines.push(format!(
-        "{}amix=inputs={n}:duration=first:normalize=0,alimiter=limit=0.98[aout]",
+    let mut master_tail = format!(
+        "{}amix=inputs={n}:duration=first:normalize=0,alimiter=limit=0.98",
         all_in.join("")
-    ));
+    );
+    if req.loop_safe_fade_ms > 0 && req.audio_mode != "loudnorm" {
+        let fade_out_sec = (req.loop_safe_fade_ms as f64 / 1000.0).min(total_dur * 0.45);
+        let fade_in_sec = 0.010_f64.min(total_dur * 0.25);
+        let fade_out_st = (total_dur - fade_out_sec).max(0.0);
+        master_tail.push_str(&format!(
+            ",afade=t=in:st=0:d={fade_in_sec:.6}:curve=hsin,afade=t=out:st={fade_out_st:.6}:d={fade_out_sec:.6}:curve=hsin"
+        ));
+    }
+    master_tail.push_str("[aout]");
+    lines.push(master_tail);
     (lines, true)
 }
 
@@ -2457,51 +3053,371 @@ pub async fn run_export_with_handle(
 ) -> VektorResult<()> {
     controller.reset();
 
-    match req.mode.as_str() {
-        "lossless" => run_lossless_export(app, bins, req, registry, controller).await,
-        _ => run_parallel_turbo_export(app, bins, req, registry, controller).await,
+    let fps = req.fps.clamp(15.0, 120.0);
+    let range_start_f = sec_to_frame(req.range_start_sec.unwrap_or(0.0).max(0.0), fps).max(0);
+    let range_end_f = sec_to_frame(
+        req.range_end_sec.unwrap_or(req.total_duration_sec),
+        fps,
+    )
+    .max(range_start_f + 1);
+    let expected_frames = (range_end_f - range_start_f).max(1);
+
+    let res = match req.mode.as_str() {
+        "lossless" => run_lossless_export(app.clone(), bins, req.clone(), registry, controller).await,
+        _ => run_parallel_turbo_export(app.clone(), bins, req.clone(), registry, controller).await,
+    };
+
+    res?;
+
+    // Strict frame-count assertion (Phase 1.1): fail loud with exact frame delta if mismatched!
+    if req.mode != "lossless" {
+        if let Some(actual_frames) =
+            probe_video_frame_count(&bins.ffprobe, Path::new(&req.output_path)).await
+        {
+            if actual_frames != expected_frames {
+                let delta = actual_frames - expected_frames;
+                let msg = format!(
+                    "CFR frame count assertion failed: expected {expected_frames} frames, got {actual_frames} frames (delta = {delta:+})"
+                );
+                emit_export(
+                    app.as_ref(),
+                    "error",
+                    0.0,
+                    0.0,
+                    "0x",
+                    None,
+                    &req.output_path,
+                    &req.mode,
+                    Some(msg.clone()),
+                );
+                return Err(VektorError::ExportFailed(msg));
+            }
+        }
     }
+
+    Ok(())
 }
 
 #[derive(Debug, Clone)]
 struct ParallelChunk {
+    start_frame: i64,
+    end_frame: i64,
     start_sec: f64,
     end_sec: f64,
     is_clean_copy: bool,
     clean_clip_id: Option<String>,
     clean_source_in_sec: f64,
+    #[allow(dead_code)]
+    clean_source_in_frame: i64,
 }
 
+#[derive(Debug, Clone)]
+struct AudioPassthroughPlan {
+    path: PathBuf,
+    seek_sec: f64,
+    dur_sec: f64,
+    full_file: bool,
+}
+
+/// Checks if the timeline's audio can be copied bit-identically with `-c:a copy` (zero double-encode tax!).
+fn plan_audio_passthrough(
+    req: &ExportRequest,
+    registry: &HashMap<String, MediaInfo>,
+) -> Option<AudioPassthroughPlan> {
+    if req.audio_mode != "passthrough" || req.loop_safe_fade_ms > 0 {
+        return None;
+    }
+    let fps = req.fps.clamp(15.0, 120.0);
+    let range_start_f = sec_to_frame(req.range_start_sec.unwrap_or(0.0).max(0.0), fps).max(0);
+    let range_end_f = sec_to_frame(
+        req.range_end_sec.unwrap_or(req.total_duration_sec),
+        fps,
+    )
+    .max(range_start_f + 1);
+    let exact_dur = frame_to_sec(range_end_f - range_start_f, fps);
+    let track_map: HashMap<&str, _> = req.tracks.iter().map(|t| (t.id.as_str(), t)).collect();
+    let any_solo = req.tracks.iter().any(|t| t.solo);
+
+    let mut active: Vec<(&ExportClip, &MediaInfo)> = Vec::new();
+    for clip in &req.clips {
+        if !matches!(clip.kind.as_str(), "video" | "audio") || clip.muted {
+            continue;
+        }
+        let Some(ref mid) = clip.media_id else {
+            continue;
+        };
+        let Some(info) = registry.get(mid) else {
+            continue;
+        };
+        if !info.has_audio {
+            continue;
+        }
+        let tr = track_map.get(clip.track_id.as_str());
+        if tr.map(|t| t.muted).unwrap_or(false)
+            || (any_solo && !tr.map(|t| t.solo).unwrap_or(false))
+        {
+            continue;
+        }
+        let cs = sec_to_frame(clip.start_sec, fps);
+        let ce = sec_to_frame(clip.start_sec + clip.duration_sec, fps);
+        if ce <= range_start_f || cs >= range_end_f {
+            continue;
+        }
+        active.push((clip, info));
+    }
+
+    if active.len() != 1 {
+        return None;
+    }
+    let (clip, info) = active[0];
+    let tr = track_map.get(clip.track_id.as_str());
+    let track_clean = tr
+        .map(|t| !t.auto_silence_drop && (t.volume - 1.0).abs() <= 0.01 && t.pan.abs() <= 0.01)
+        .unwrap_or(true);
+    let clip_clean = (clip.speed - 1.0).abs() < 1e-3
+        && (clip.volume - 1.0).abs() <= 0.01
+        && !clip.audio_fx.is_active()
+        && clip.fade_in_sec <= 0.005
+        && clip.fade_out_sec <= 0.005;
+    if !track_clean || !clip_clean {
+        return None;
+    }
+    let codec_ok = matches!(
+        info.audio_codec.as_deref(),
+        Some("aac") | Some("mp3") | Some("ac3") | Some("eac3") | Some("alac")
+    );
+    if !codec_ok {
+        return None;
+    }
+    let clip_start_f = sec_to_frame(clip.start_sec, fps);
+    let clip_end_f = sec_to_frame(clip.start_sec + clip.duration_sec, fps);
+    if clip_start_f > range_start_f + 1 || clip_end_f < range_end_f - 1 {
+        return None;
+    }
+    let trim_f = (range_start_f - clip_start_f).max(0);
+    let seek_sec = (clip.source_in_sec + frame_to_sec(trim_f, fps)).max(0.0);
+    let full_file = seek_sec <= 0.002 && (info.duration_sec - exact_dur).abs() <= 0.08;
+
+    Some(AudioPassthroughPlan {
+        path: PathBuf::from(&info.path),
+        seek_sec,
+        dur_sec: exact_dur,
+        full_file,
+    })
+}
+
+/// Splits candidate clean smart segments strictly on IDR keyframe boundaries so stream-copying
+/// NEVER drops frames or breaks GOPs; leading/trailing partial GOPs are re-encoded cleanly!
+fn split_smart_segments_on_idr(
+    segments: Vec<crate::export::analyzer::SmartSegment>,
+    req: &ExportRequest,
+    registry: &HashMap<String, MediaInfo>,
+    keyframe_index: &KeyframeIndex,
+) -> Vec<ParallelChunk> {
+    let fps = req.fps.clamp(15.0, 120.0);
+    let min_copy_frames = sec_to_frame(1.5, fps).max(30);
+    let mut out: Vec<ParallelChunk> = Vec::new();
+
+    for seg in segments {
+        if !seg.is_clean {
+            out.push(ParallelChunk {
+                start_frame: seg.start_frame,
+                end_frame: seg.end_frame,
+                start_sec: seg.start_sec,
+                end_sec: seg.end_sec,
+                is_clean_copy: false,
+                clean_clip_id: None,
+                clean_source_in_sec: 0.0,
+                clean_source_in_frame: 0,
+            });
+            continue;
+        }
+
+        let info_opt = seg
+            .clean_clip_id
+            .as_deref()
+            .and_then(|cid| req.clips.iter().find(|c| c.id == cid))
+            .and_then(|c| c.media_id.as_ref())
+            .and_then(|mid| registry.get(mid));
+
+        let Some(info) = info_opt else {
+            out.push(ParallelChunk {
+                start_frame: seg.start_frame,
+                end_frame: seg.end_frame,
+                start_sec: seg.start_sec,
+                end_sec: seg.end_sec,
+                is_clean_copy: false,
+                clean_clip_id: None,
+                clean_source_in_sec: 0.0,
+                clean_source_in_frame: 0,
+            });
+            continue;
+        };
+
+        let path_lc = info.path.to_lowercase();
+        let Some(kfs) = keyframe_index.get(&path_lc) else {
+            out.push(ParallelChunk {
+                start_frame: seg.start_frame,
+                end_frame: seg.end_frame,
+                start_sec: seg.start_sec,
+                end_sec: seg.end_sec,
+                is_clean_copy: false,
+                clean_clip_id: None,
+                clean_source_in_sec: 0.0,
+                clean_source_in_frame: 0,
+            });
+            continue;
+        };
+
+        let src_start_f = seg.clean_source_in_frame;
+        let seg_frames = seg.end_frame - seg.start_frame;
+        let src_end_f = src_start_f + seg_frames;
+        let src_total_f = sec_to_frame(info.duration_sec, fps);
+
+        let kf_pairs: Vec<(i64, f64)> = kfs
+            .iter()
+            .map(|&pts| (sec_to_frame(pts, fps), pts))
+            .collect();
+
+        // First IDR keyframe >= src_start_f
+        let start_kf = kf_pairs
+            .iter()
+            .copied()
+            .find(|&(f, _)| f >= src_start_f && f < src_end_f);
+        // End boundary: either EOF of source file OR last IDR keyframe <= src_end_f
+        let end_kf_f = if src_end_f >= src_total_f - 1 {
+            Some(src_end_f)
+        } else {
+            kf_pairs
+                .iter()
+                .rev()
+                .find(|&&(f, _)| f <= src_end_f && f > src_start_f)
+                .map(|&(f, _)| f)
+        };
+
+        if let (Some((kf_s_f, kf_s_pts)), Some(kf_e_f)) = (start_kf, end_kf_f) {
+            if kf_e_f - kf_s_f >= min_copy_frames {
+                let lead_frames = kf_s_f - src_start_f;
+                let mid_start_f = seg.start_frame + lead_frames;
+                let mid_end_f = seg.start_frame + (kf_e_f - src_start_f);
+
+                if mid_start_f > seg.start_frame {
+                    out.push(ParallelChunk {
+                        start_frame: seg.start_frame,
+                        end_frame: mid_start_f,
+                        start_sec: frame_to_sec(seg.start_frame, fps),
+                        end_sec: frame_to_sec(mid_start_f, fps),
+                        is_clean_copy: false,
+                        clean_clip_id: None,
+                        clean_source_in_sec: 0.0,
+                        clean_source_in_frame: 0,
+                    });
+                }
+                out.push(ParallelChunk {
+                    start_frame: mid_start_f,
+                    end_frame: mid_end_f,
+                    start_sec: frame_to_sec(mid_start_f, fps),
+                    end_sec: frame_to_sec(mid_end_f, fps),
+                    is_clean_copy: true,
+                    clean_clip_id: seg.clean_clip_id.clone(),
+                    clean_source_in_sec: kf_s_pts,
+                    clean_source_in_frame: kf_s_f,
+                });
+                if seg.end_frame > mid_end_f {
+                    out.push(ParallelChunk {
+                        start_frame: mid_end_f,
+                        end_frame: seg.end_frame,
+                        start_sec: frame_to_sec(mid_end_f, fps),
+                        end_sec: frame_to_sec(seg.end_frame, fps),
+                        is_clean_copy: false,
+                        clean_clip_id: None,
+                        clean_source_in_sec: 0.0,
+                        clean_source_in_frame: 0,
+                    });
+                }
+                continue;
+            }
+        }
+
+        // Not enough IDR-aligned clean span -> re-encode cleanly
+        out.push(ParallelChunk {
+            start_frame: seg.start_frame,
+            end_frame: seg.end_frame,
+            start_sec: seg.start_sec,
+            end_sec: seg.end_sec,
+            is_clean_copy: false,
+            clean_clip_id: None,
+            clean_source_in_sec: 0.0,
+            clean_source_in_frame: 0,
+        });
+    }
+
+    // Merge adjacent dirty chunks
+    let mut merged: Vec<ParallelChunk> = Vec::new();
+    for ch in out {
+        if let Some(last) = merged.last_mut() {
+            if !last.is_clean_copy && !ch.is_clean_copy {
+                last.end_frame = ch.end_frame;
+                last.end_sec = ch.end_sec;
+                continue;
+            }
+        }
+        merged.push(ch);
+    }
+    merged
+}
+
+#[cfg(test)]
 fn plan_parallel_chunks(
     req: &ExportRequest,
     registry: &HashMap<String, MediaInfo>,
     allow_stream_copy: bool,
 ) -> Vec<ParallelChunk> {
-    let range_start = req.range_start_sec.unwrap_or(0.0).max(0.0);
-    let range_end = req
-        .range_end_sec
-        .unwrap_or(req.total_duration_sec)
-        .max(range_start + 0.05);
+    plan_parallel_chunks_with_keyframes(req, registry, allow_stream_copy, &HashMap::new())
+}
+
+fn plan_parallel_chunks_with_keyframes(
+    req: &ExportRequest,
+    registry: &HashMap<String, MediaInfo>,
+    allow_stream_copy: bool,
+    keyframe_index: &KeyframeIndex,
+) -> Vec<ParallelChunk> {
+    let fps = req.fps.clamp(15.0, 120.0);
+    let range_start_f = sec_to_frame(req.range_start_sec.unwrap_or(0.0).max(0.0), fps).max(0);
+    let range_end_f = sec_to_frame(
+        req.range_end_sec.unwrap_or(req.total_duration_sec),
+        fps,
+    )
+    .max(range_start_f + 1);
+    let range_start = frame_to_sec(range_start_f, fps);
+    let range_end = frame_to_sec(range_end_f, fps);
 
     if allow_stream_copy {
         let smart = plan_smart_segments(req, registry);
         if smart.iter().any(|s| s.is_clean) {
-            return smart
-                .into_iter()
-                .map(|s| ParallelChunk {
-                    start_sec: s.start_sec,
-                    end_sec: s.end_sec,
-                    is_clean_copy: s.is_clean,
-                    clean_clip_id: s.clean_clip_id,
-                    clean_source_in_sec: s.clean_source_in_sec,
-                })
-                .collect();
+            if keyframe_index.is_empty() {
+                return smart
+                    .into_iter()
+                    .map(|s| ParallelChunk {
+                        start_frame: s.start_frame,
+                        end_frame: s.end_frame,
+                        start_sec: s.start_sec,
+                        end_sec: s.end_sec,
+                        is_clean_copy: s.is_clean,
+                        clean_clip_id: s.clean_clip_id,
+                        clean_source_in_sec: s.clean_source_in_sec,
+                        clean_source_in_frame: s.clean_source_in_frame,
+                    })
+                    .collect();
+            }
+            let idr_chunks = split_smart_segments_on_idr(smart, req, registry, keyframe_index);
+            if idr_chunks.iter().any(|c| c.is_clean_copy) {
+                return idr_chunks;
+            }
         }
     }
 
     let track_map: HashMap<&str, _> = req.tracks.iter().map(|t| (t.id.as_str(), t)).collect();
-    let fps = req.fps.clamp(15.0, 120.0);
-    let snap_frame = |t: f64| -> f64 { ((t * fps).round() / fps).clamp(range_start, range_end) };
 
     let mut visuals: Vec<&ExportClip> = req
         .clips
@@ -2516,32 +3432,37 @@ fn plan_parallel_chunks(
                     .unwrap_or(false)
         })
         .filter(|c| !track_map.get(c.track_id.as_str()).map(|t| t.hidden).unwrap_or(false))
-        .filter(|c| c.start_sec + c.duration_sec > range_start + 0.01 && c.start_sec < range_end - 0.01)
+        .filter(|c| {
+            let cs = sec_to_frame(c.start_sec, fps);
+            let ce = sec_to_frame(c.start_sec + c.duration_sec, fps);
+            ce > range_start_f && cs < range_end_f
+        })
         .collect();
 
     if visuals.len() < 2 {
         return vec![ParallelChunk {
+            start_frame: range_start_f,
+            end_frame: range_end_f,
             start_sec: range_start,
             end_sec: range_end,
             is_clean_copy: false,
             clean_clip_id: None,
             clean_source_in_sec: 0.0,
+            clean_source_in_frame: 0,
         }];
     }
 
-    // Interval-Aware Island Partitioning: merge genuinely overlapping visual clips (>20ms)
-    // into disjoint islands, then subdivide overly dense/long islands at exact frame-aligned boundaries
-    // so 36-clip split-screen Shorts cap concurrent D3D11VA decoders (<=4) & run 2-way parallel on AMF!
-    visuals.sort_by(|a, b| a.start_sec.total_cmp(&b.start_sec));
-    let mut islands: Vec<(f64, f64)> = Vec::new();
+    // Interval-Aware Island Partitioning using strict integer frames
+    visuals.sort_by_key(|c| sec_to_frame(c.start_sec, fps));
+    let mut islands: Vec<(i64, i64)> = Vec::new();
     for clip in &visuals {
-        let cs = clip.start_sec.clamp(range_start, range_end);
-        let ce = (clip.start_sec + clip.duration_sec).clamp(range_start, range_end);
-        if ce <= cs + 0.02 {
+        let cs = sec_to_frame(clip.start_sec, fps).clamp(range_start_f, range_end_f);
+        let ce = sec_to_frame(clip.start_sec + clip.duration_sec, fps).clamp(range_start_f, range_end_f);
+        if ce <= cs {
             continue;
         }
         if let Some(last) = islands.last_mut() {
-            if cs < last.1 - 0.02 {
+            if cs < last.1 {
                 last.1 = last.1.max(ce);
                 continue;
             }
@@ -2549,91 +3470,111 @@ fn plan_parallel_chunks(
         islands.push((cs, ce));
     }
 
-    // Subdivide any dense/long island (>8.5s or >6 visual clips) into ~5.5s frame-aligned chunks
-    let mut subdivided: Vec<(f64, f64)> = Vec::new();
-    for (cs, ce) in islands {
-        let dur = ce - cs;
+    let min_margin_f = sec_to_frame(1.2, fps).max(15);
+    let mut subdivided: Vec<(i64, i64)> = Vec::new();
+    for (cs_f, ce_f) in islands {
+        let dur = frame_to_sec(ce_f - cs_f, fps);
         let island_clips: Vec<&ExportClip> = visuals
             .iter()
             .copied()
-            .filter(|c| c.start_sec < ce - 0.01 && c.start_sec + c.duration_sec > cs + 0.01)
+            .filter(|c| {
+                sec_to_frame(c.start_sec, fps) < ce_f
+                    && sec_to_frame(c.start_sec + c.duration_sec, fps) > cs_f
+            })
             .collect();
         let video_count = island_clips.iter().filter(|c| c.kind == "video").count();
 
         if dur > 8.5 || (dur > 4.5 && (island_clips.len() > 8 || video_count > 4)) {
             let target_chunks = ((dur / 5.5).ceil() as usize).clamp(2, 8);
-            let step = dur / target_chunks as f64;
-            let mut edges: Vec<f64> = island_clips
+            let step_f = (ce_f - cs_f) / target_chunks as i64;
+            let mut edges: Vec<i64> = island_clips
                 .iter()
-                .flat_map(|c| [c.start_sec, c.start_sec + c.duration_sec])
-                .filter(|&t| t > cs + 1.5 && t < ce - 1.5)
+                .flat_map(|c| {
+                    [
+                        sec_to_frame(c.start_sec, fps),
+                        sec_to_frame(c.start_sec + c.duration_sec, fps),
+                    ]
+                })
+                .filter(|&f| f > cs_f + min_margin_f && f < ce_f - min_margin_f)
                 .collect();
-            edges.sort_by(|a, b| a.total_cmp(b));
+            edges.sort_unstable();
+            edges.dedup();
 
-            let mut cur = cs;
+            let mut cur_f = cs_f;
             for k in 1..target_chunks {
-                let ideal = cs + step * k as f64;
-                // Prefer snapping to an actual clip edit boundary near `ideal`
-                let best = edges
+                let ideal_f = cs_f + step_f * k as i64;
+                let max_snap_f = sec_to_frame(1.6, fps);
+                let best_f = edges
                     .iter()
                     .copied()
-                    .filter(|&e| e > cur + 1.8 && e < ce - 1.5 && (e - ideal).abs() <= 1.6)
-                    .min_by(|a, b| (a - ideal).abs().total_cmp(&(b - ideal).abs()))
-                    .unwrap_or(ideal);
-                let snapped = snap_frame(best);
-                if snapped > cur + 1.2 && ce - snapped > 1.2 {
-                    subdivided.push((cur, snapped));
-                    cur = snapped;
+                    .filter(|&e| e > cur_f + min_margin_f && e < ce_f - min_margin_f && (e - ideal_f).abs() <= max_snap_f)
+                    .min_by_key(|&e| (e - ideal_f).abs())
+                    .unwrap_or(ideal_f);
+                if best_f > cur_f + min_margin_f && ce_f - best_f > min_margin_f {
+                    subdivided.push((cur_f, best_f));
+                    cur_f = best_f;
                 }
             }
-            if ce > cur + 0.05 {
-                subdivided.push((cur, ce));
+            if ce_f > cur_f {
+                subdivided.push((cur_f, ce_f));
             }
         } else {
-            subdivided.push((cs, ce));
+            subdivided.push((cs_f, ce_f));
         }
     }
 
     let mut chunks = Vec::new();
-    let mut cursor = range_start;
-    for (cs, ce) in subdivided {
-        if cs > cursor + 0.05 {
+    let mut cursor_f = range_start_f;
+    for (cs_f, ce_f) in subdivided {
+        if cs_f > cursor_f {
             chunks.push(ParallelChunk {
-                start_sec: cursor,
-                end_sec: cs,
+                start_frame: cursor_f,
+                end_frame: cs_f,
+                start_sec: frame_to_sec(cursor_f, fps),
+                end_sec: frame_to_sec(cs_f, fps),
                 is_clean_copy: false,
                 clean_clip_id: None,
                 clean_source_in_sec: 0.0,
+                clean_source_in_frame: 0,
             });
         }
-        if ce > cs + 0.05 {
+        if ce_f > cs_f {
             chunks.push(ParallelChunk {
-                start_sec: cs,
-                end_sec: ce,
+                start_frame: cs_f,
+                end_frame: ce_f,
+                start_sec: frame_to_sec(cs_f, fps),
+                end_sec: frame_to_sec(ce_f, fps),
                 is_clean_copy: false,
                 clean_clip_id: None,
                 clean_source_in_sec: 0.0,
+                clean_source_in_frame: 0,
             });
-            cursor = ce;
+            cursor_f = ce_f;
         }
     }
-    if range_end > cursor + 0.05 {
+    if range_end_f > cursor_f {
         chunks.push(ParallelChunk {
-            start_sec: cursor,
-            end_sec: range_end,
+            start_frame: cursor_f,
+            end_frame: range_end_f,
+            start_sec: frame_to_sec(cursor_f, fps),
+            end_sec: frame_to_sec(range_end_f, fps),
             is_clean_copy: false,
             clean_clip_id: None,
             clean_source_in_sec: 0.0,
+            clean_source_in_frame: 0,
         });
     }
 
     if chunks.is_empty() {
         vec![ParallelChunk {
+            start_frame: range_start_f,
+            end_frame: range_end_f,
             start_sec: range_start,
             end_sec: range_end,
             is_clean_copy: false,
             clean_clip_id: None,
             clean_source_in_sec: 0.0,
+            clean_source_in_frame: 0,
         }]
     } else {
         chunks
@@ -2647,15 +3588,12 @@ async fn run_parallel_turbo_export(
     registry: &HashMap<String, MediaInfo>,
     controller: Arc<ExportController>,
 ) -> VektorResult<()> {
+    let keyframe_index = Arc::new(collect_project_keyframes(&bins.ffprobe, &req, registry).await);
     let allow_copy = req.mode == "smart";
-    let chunks = plan_parallel_chunks(&req, registry, allow_copy);
+    let chunks = plan_parallel_chunks_with_keyframes(&req, registry, allow_copy, &keyframe_index);
 
-    if allow_copy && chunks.iter().all(|c| c.is_clean_copy) {
-        return run_lossless_export(app, bins, req, registry, controller).await;
-    }
-
-    if chunks.len() <= 1 {
-        return run_encoded_export(app, bins, req, registry, controller).await;
+    if chunks.len() <= 1 && !chunks.first().map(|c| c.is_clean_copy).unwrap_or(false) {
+        return run_encoded_export(app, bins, req, registry, controller, keyframe_index).await;
     }
 
     let tmp_dir = std::env::temp_dir().join(format!("vektor_turbo_{}", uuid::Uuid::new_v4()));
@@ -2699,6 +3637,7 @@ async fn run_parallel_turbo_export(
         let reg_c = registry.clone();
         let ctrl_c = controller.clone();
         let app_c = app.clone();
+        let kf_c = keyframe_index.clone();
         let seg_out = tmp_dir.join(format!("vseg_{idx:04}.mp4"));
         let seg_out_ret = seg_out.clone();
 
@@ -2708,51 +3647,83 @@ async fn run_parallel_turbo_export(
                 return Err(VektorError::ExportCancelled);
             }
 
+            let chunk_frames = (chunk.end_frame - chunk.start_frame).max(1);
+            let mut copied_ok = false;
+
             if chunk.is_clean_copy {
-                let clip_id = chunk.clean_clip_id.as_deref().unwrap_or("");
-                let info = req_c
-                    .clips
-                    .iter()
-                    .find(|c| c.id == clip_id)
+                if let Some(info) = chunk
+                    .clean_clip_id
+                    .as_deref()
+                    .and_then(|cid| req_c.clips.iter().find(|c| c.id == cid))
                     .and_then(|c| c.media_id.as_ref())
                     .and_then(|id| reg_c.get(id))
-                    .ok_or_else(|| VektorError::ExportFailed("Missing media for clean chunk".into()))?;
-                let seg_dur = (chunk.end_sec - chunk.start_sec).max(0.05);
-                let status = silent_tokio_command(&bins_c.ffmpeg, false)
-                    .args([
-                        "-y",
-                        "-hide_banner",
-                        "-loglevel",
-                        "error",
-                        "-nostdin",
-                        "-ss",
-                        &format!("{:.4}", chunk.clean_source_in_sec),
+                {
+                    let mut copy_cmd = silent_tokio_command(&bins_c.ffmpeg, false);
+                    copy_cmd.args(["-y", "-hide_banner", "-loglevel", "error", "-nostdin"]);
+                    if chunk.clean_source_in_sec > 1e-4 {
+                        copy_cmd.args(["-ss", &format!("{:.6}", chunk.clean_source_in_sec)]);
+                    }
+                    copy_cmd.args([
                         "-i",
                         &info.path,
-                        "-t",
-                        &format!("{:.4}", seg_dur),
                         "-an",
                         "-c:v",
                         "copy",
+                        "-frames:v",
+                        &chunk_frames.to_string(),
+                        "-colorspace",
+                        "bt709",
+                        "-color_primaries",
+                        "bt709",
+                        "-color_trc",
+                        "bt709",
+                        "-color_range",
+                        "tv",
                         "-video_track_timescale",
                         "60000",
                         "-avoid_negative_ts",
                         "make_zero",
-                    ])
-                    .arg(&seg_out)
-                    .status()
-                    .await?;
-                if !status.success() {
-                    return Err(VektorError::ExportFailed(format!(
-                        "Clean video copy failed on chunk {idx}"
-                    )));
+                    ]);
+                    if info.video_codec.as_deref() == Some("h264") {
+                        copy_cmd.args([
+                            "-bsf:v",
+                            "h264_metadata=colour_primaries=1:transfer_characteristics=1:matrix_coefficients=1:video_full_range_flag=0",
+                        ]);
+                    } else if info.video_codec.as_deref() == Some("hevc") {
+                        copy_cmd.args([
+                            "-bsf:v",
+                            "hevc_metadata=colour_primaries=1:transfer_characteristics=1:matrix_coefficients=1:video_full_range_flag=0",
+                        ]);
+                    }
+                    copy_cmd.arg(&seg_out);
+                    if let Ok(st) = copy_cmd.status().await {
+                        if st.success() {
+                            if probe_video_frame_count(&bins_c.ffprobe, &seg_out).await
+                                == Some(chunk_frames)
+                            {
+                                copied_ok = true;
+                            }
+                        }
+                    }
                 }
-            } else {
+            }
+
+            if !copied_ok {
                 let mut sub = req_c.clone();
                 sub.output_path = seg_out.to_string_lossy().to_string();
                 sub.range_start_sec = Some(chunk.start_sec);
                 sub.range_end_sec = Some(chunk.end_sec);
-                render_encoded_file(app_c.as_ref(), &bins_c, &sub, &reg_c, ctrl_c, false, false).await?;
+                render_encoded_file(
+                    app_c.as_ref(),
+                    &bins_c,
+                    &sub,
+                    &reg_c,
+                    ctrl_c,
+                    false,
+                    false,
+                    &kf_c,
+                )
+                .await?;
             }
 
             let pct = 0.08 + ((idx + 1) as f32 / total_chunks as f32) * 0.84;
@@ -2761,7 +3732,7 @@ async fn run_parallel_turbo_export(
                 "running",
                 pct.min(0.92),
                 0.0,
-                if chunk.is_clean_copy { "smart-copy" } else { "turbo-amf" },
+                if copied_ok { "smart-copy" } else { "turbo-amf" },
                 None,
                 &req_c.output_path,
                 use_codec,
@@ -2797,7 +3768,7 @@ async fn run_parallel_turbo_export(
             emit_export(app.as_ref(), "cancelled", 0.0, 0.0, "0x", None, &req.output_path, use_codec, None);
             return Err(err);
         }
-        return run_encoded_export(app, bins, req, registry, controller).await;
+        return run_encoded_export(app, bins, req, registry, controller, keyframe_index).await;
     }
 
     let list_path = tmp_dir.join("vconcat.txt");
@@ -2824,7 +3795,7 @@ async fn run_parallel_turbo_export(
 
     if has_audio_file && audio_out.is_file() {
         mux.arg("-i").arg(&audio_out);
-        mux.args(["-map", "0:v:0", "-map", "1:a:0", "-c", "copy", "-shortest"]);
+        mux.args(["-map", "0:v:0", "-map", "1:a:0", "-c", "copy"]);
     } else {
         mux.args(["-c", "copy"]);
     }
@@ -2847,8 +3818,90 @@ async fn run_parallel_turbo_export(
         );
         Ok(())
     } else {
-        run_encoded_export(app, bins, req, registry, controller).await
+        run_encoded_export(app, bins, req, registry, controller, keyframe_index).await
     }
+}
+
+/// Runs 2-pass EBU R128 loudnorm (`I=-14.0, TP=-1.5, LRA=7`) + optional `loopSafeFadeMs`
+/// and encodes 256k AAC 48 kHz stereo to `out_path`.
+async fn run_two_pass_loudnorm_audio(
+    bins: &FfmpegBinaries,
+    src_wav: &Path,
+    exact_dur: f64,
+    loop_safe_fade_ms: u32,
+    bitrate_kbps: u32,
+    out_path: &Path,
+) -> VektorResult<bool> {
+    // Pass 1: Measure loudness statistics
+    let p1 = silent_tokio_command(&bins.ffmpeg, false)
+        .args([
+            "-hide_banner",
+            "-nostdin",
+            "-i",
+        ])
+        .arg(src_wav)
+        .args([
+            "-vn",
+            "-af",
+            "loudnorm=I=-14.0:TP=-1.5:LRA=7:print_format=json",
+            "-f",
+            "null",
+            "-",
+        ])
+        .output()
+        .await?;
+
+    let stderr = String::from_utf8_lossy(&p1.stderr);
+    let measured_json = stderr
+        .rfind('{')
+        .and_then(|start| stderr[start..].find('}').map(|end| &stderr[start..=start + end]))
+        .and_then(|slice| serde_json::from_str::<serde_json::Value>(slice).ok());
+
+    let mut af = if let Some(v) = measured_json {
+        let mi = v.get("input_i").and_then(|x| x.as_str()).unwrap_or("-14.0");
+        let mtp = v.get("input_tp").and_then(|x| x.as_str()).unwrap_or("-1.5");
+        let mlra = v.get("input_lra").and_then(|x| x.as_str()).unwrap_or("7.0");
+        let mth = v.get("input_thresh").and_then(|x| x.as_str()).unwrap_or("-24.0");
+        let off = v.get("target_offset").and_then(|x| x.as_str()).unwrap_or("0.0");
+        format!(
+            "loudnorm=I=-14.0:TP=-1.5:LRA=7:measured_I={mi}:measured_TP={mtp}:measured_LRA={mlra}:measured_thresh={mth}:offset={off}:linear=true:print_format=summary,aresample=48000,atrim=start=0:duration={exact_dur:.6}"
+        )
+    } else {
+        format!("loudnorm=I=-14.0:TP=-1.5:LRA=7,aresample=48000,atrim=start=0:duration={exact_dur:.6}")
+    };
+
+    if loop_safe_fade_ms > 0 {
+        let fade_out_sec = (loop_safe_fade_ms as f64 / 1000.0).min(exact_dur * 0.45);
+        let fade_in_sec = 0.010_f64.min(exact_dur * 0.25);
+        let fade_out_st = (exact_dur - fade_out_sec).max(0.0);
+        af.push_str(&format!(
+            ",afade=t=in:st=0:d={fade_in_sec:.6}:curve=hsin,afade=t=out:st={fade_out_st:.6}:d={fade_out_sec:.6}:curve=hsin"
+        ));
+    }
+
+    let br = bitrate_kbps.max(256).clamp(128, 320);
+    let ok = silent_tokio_command(&bins.ffmpeg, false)
+        .args(["-y", "-hide_banner", "-loglevel", "error", "-nostdin", "-i"])
+        .arg(src_wav)
+        .args([
+            "-vn",
+            "-af",
+            &af,
+            "-ar",
+            "48000",
+            "-ac",
+            "2",
+            "-c:a",
+            "aac",
+            "-b:a",
+            &format!("{br}k"),
+        ])
+        .arg(out_path)
+        .status()
+        .await
+        .map(|s| s.success())
+        .unwrap_or(false);
+    Ok(ok)
 }
 
 async fn render_audio_only_track(
@@ -2857,13 +3910,36 @@ async fn render_audio_only_track(
     registry: &HashMap<String, MediaInfo>,
     out_path: &Path,
 ) -> VektorResult<bool> {
-    let range_start = req.range_start_sec.unwrap_or(0.0).max(0.0);
-    let range_end = req
-        .range_end_sec
-        .unwrap_or(req.total_duration_sec)
-        .max(range_start + 0.05);
-    let any_solo = req.tracks.iter().any(|t| t.solo);
+    let fps = req.fps.clamp(15.0, 120.0);
+    let range_start_f = sec_to_frame(req.range_start_sec.unwrap_or(0.0).max(0.0), fps).max(0);
+    let range_end_f = sec_to_frame(
+        req.range_end_sec.unwrap_or(req.total_duration_sec),
+        fps,
+    )
+    .max(range_start_f + 1);
+    let range_start = frame_to_sec(range_start_f, fps);
+    let range_end = frame_to_sec(range_end_f, fps);
+    let exact_dur = frame_to_sec(range_end_f - range_start_f, fps);
 
+    // Zero-double-encode passthrough (`-c:a copy`) when audio is single untouched clip!
+    if let Some(pa) = plan_audio_passthrough(req, registry) {
+        let mut cmd = silent_tokio_command(&bins.ffmpeg, false);
+        cmd.args(["-y", "-hide_banner", "-loglevel", "error", "-nostdin"]);
+        if !pa.full_file && pa.seek_sec > 0.002 {
+            cmd.args(["-ss", &format!("{:.6}", pa.seek_sec)]);
+        }
+        cmd.arg("-i").arg(&pa.path);
+        if !pa.full_file {
+            cmd.args(["-t", &format!("{:.6}", pa.dur_sec)]);
+        }
+        cmd.args(["-vn", "-c:a", "copy", "-avoid_negative_ts", "make_zero"])
+            .arg(out_path);
+        if cmd.status().await.map(|s| s.success()).unwrap_or(false) {
+            return Ok(true);
+        }
+    }
+
+    let any_solo = req.tracks.iter().any(|t| t.solo);
     let (inputs, clip_input_map) = prepare_clip_inputs_ext(
         req,
         registry,
@@ -2881,15 +3957,54 @@ async fn render_audio_only_track(
         std::env::temp_dir().join(format!("vektor_agraph_{}.txt", uuid::Uuid::new_v4()));
     tokio::fs::write(&script_path, lines.join(";\n")).await?;
 
+    if req.audio_mode == "loudnorm" {
+        let wav_path =
+            std::env::temp_dir().join(format!("vektor_amix_{}.wav", uuid::Uuid::new_v4()));
+        let mut cmd = silent_tokio_command(&bins.ffmpeg, false);
+        cmd.args(["-y", "-hide_banner", "-loglevel", "error", "-nostdin", "-threads", "1", "-filter_complex_threads", "1"]);
+        for inp in &inputs {
+            cmd.args(["-threads", "1"]);
+            if !inp.is_image && inp.seek_sec > 0.005 {
+                cmd.args(["-ss", &format!("{:.6}", inp.seek_sec)]);
+            }
+            if let Some(dur) = inp.read_dur_sec {
+                cmd.args(["-t", &format!("{:.6}", dur)]);
+            }
+            cmd.arg("-i").arg(&inp.path);
+        }
+        cmd.arg("-vn")
+            .arg("-/filter_complex")
+            .arg(&script_path)
+            .args(["-map", "[aout]", "-ar", "48000", "-ac", "2", "-c:a", "pcm_f32le"])
+            .arg(&wav_path);
+        let mix_ok = cmd.status().await.map(|s| s.success()).unwrap_or(false);
+        let _ = tokio::fs::remove_file(&script_path).await;
+        if !mix_ok {
+            let _ = tokio::fs::remove_file(&wav_path).await;
+            return Ok(false);
+        }
+        let ok = run_two_pass_loudnorm_audio(
+            bins,
+            &wav_path,
+            exact_dur,
+            req.loop_safe_fade_ms,
+            req.audio_bitrate_kbps,
+            out_path,
+        )
+        .await?;
+        let _ = tokio::fs::remove_file(&wav_path).await;
+        return Ok(ok);
+    }
+
     let mut cmd = silent_tokio_command(&bins.ffmpeg, false);
     cmd.args(["-y", "-hide_banner", "-loglevel", "error", "-nostdin", "-threads", "1", "-filter_complex_threads", "1"]);
     for inp in &inputs {
         cmd.args(["-threads", "1"]);
         if !inp.is_image && inp.seek_sec > 0.005 {
-            cmd.args(["-ss", &format!("{:.4}", inp.seek_sec)]);
+            cmd.args(["-ss", &format!("{:.6}", inp.seek_sec)]);
         }
         if let Some(dur) = inp.read_dur_sec {
-            cmd.args(["-t", &format!("{:.4}", dur)]);
+            cmd.args(["-t", &format!("{:.6}", dur)]);
         }
         cmd.arg("-i").arg(&inp.path);
     }
@@ -2899,6 +4014,10 @@ async fn render_audio_only_track(
         .args([
             "-map",
             "[aout]",
+            "-ar",
+            "48000",
+            "-ac",
+            "2",
             "-c:a",
             "aac",
             "-b:a",
@@ -3026,6 +4145,7 @@ async fn run_encoded_export(
     req: ExportRequest,
     registry: &HashMap<String, MediaInfo>,
     controller: Arc<ExportController>,
+    keyframe_index: Arc<KeyframeIndex>,
 ) -> VektorResult<()> {
     let use_codec = match req.codec.as_str() {
         "hevc_amf" if bins.capabilities.hevc_amf => "hevc_amf",
@@ -3033,8 +4153,76 @@ async fn run_encoded_export(
         _ => "libx264",
     };
 
-    let final_res =
-        render_encoded_file(app.as_ref(), bins, &req, registry, controller, true, true).await;
+    // For passthrough (`-c:a copy`) or 2-pass EBU R128 `loudnorm`, render video and audio cleanly in parallel and mux `-c copy`!
+    let need_separate_audio =
+        req.audio_mode == "loudnorm" || plan_audio_passthrough(&req, registry).is_some();
+
+    let final_res = if need_separate_audio {
+        let tmp_dir = std::env::temp_dir().join(format!("vektor_single_{}", uuid::Uuid::new_v4()));
+        tokio::fs::create_dir_all(&tmp_dir).await?;
+        let vid_out = tmp_dir.join("video_only.mp4");
+        let aud_out = tmp_dir.join("audio_master.m4a");
+
+        let mut vid_req = req.clone();
+        vid_req.output_path = vid_out.to_string_lossy().to_string();
+
+        let bins_a = bins.clone();
+        let req_a = req.clone();
+        let reg_a = registry.clone();
+        let aud_out_c = aud_out.clone();
+        let audio_task = tokio::spawn(async move {
+            render_audio_only_track(&bins_a, &req_a, &reg_a, &aud_out_c).await
+        });
+
+        let vid_res = render_encoded_file(
+            app.as_ref(),
+            bins,
+            &vid_req,
+            registry,
+            controller,
+            true,
+            false,
+            &keyframe_index,
+        )
+        .await;
+
+        let has_audio_file = audio_task.await.ok().and_then(|r| r.ok()).unwrap_or(false);
+
+        let res = match vid_res {
+            Ok(()) => {
+                let mut mux = silent_tokio_command(&bins.ffmpeg, false);
+                mux.args(["-y", "-hide_banner", "-loglevel", "error", "-nostdin", "-i"])
+                    .arg(&vid_out);
+                if has_audio_file && aud_out.is_file() {
+                    mux.arg("-i").arg(&aud_out);
+                    mux.args(["-map", "0:v:0", "-map", "1:a:0", "-c", "copy"]);
+                } else {
+                    mux.args(["-c", "copy"]);
+                }
+                mux.args(["-movflags", "+faststart"]).arg(&req.output_path);
+                if mux.status().await.map(|s| s.success()).unwrap_or(false) {
+                    Ok(())
+                } else {
+                    Err(VektorError::ExportFailed("Final broadcast audio/video mux failed".into()))
+                }
+            }
+            Err(e) => Err(e),
+        };
+        let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
+        res
+    } else {
+        render_encoded_file(
+            app.as_ref(),
+            bins,
+            &req,
+            registry,
+            controller,
+            true,
+            true,
+            &keyframe_index,
+        )
+        .await
+    };
 
     match &final_res {
         Ok(()) => emit_export(app.as_ref(), "done", 1.0, 0.0, "done", Some(0.0), &req.output_path, use_codec, None),
@@ -3054,6 +4242,7 @@ async fn render_encoded_file(
     controller: Arc<ExportController>,
     emit_progress: bool,
     include_audio: bool,
+    keyframe_index: &KeyframeIndex,
 ) -> VektorResult<()> {
     let graphics_map = prepare_graphic_clips(req)?;
     let input_mode = if include_audio {
@@ -3061,22 +4250,27 @@ async fn render_encoded_file(
     } else {
         InputMode::VideoOnly
     };
-    let (inputs, clip_input_map) = prepare_clip_inputs_ext(
+    let (inputs, clip_input_map) = prepare_clip_inputs_with_keyframes(
         req,
         registry,
         bins.capabilities.d3d11va,
         input_mode,
         &graphics_map,
+        keyframe_index,
     );
 
     // Compile single-pass libass (.ass) viral captions for this chunk window (100+ FPS!)
     let w = (req.width.max(320) / 2) * 2;
     let h = (req.height.max(180) / 2) * 2;
-    let range_start = req.range_start_sec.unwrap_or(0.0).max(0.0);
-    let range_end = req
-        .range_end_sec
-        .unwrap_or(req.total_duration_sec)
-        .max(range_start + 0.05);
+    let fps = req.fps.clamp(15.0, 120.0);
+    let range_start_f = sec_to_frame(req.range_start_sec.unwrap_or(0.0).max(0.0), fps).max(0);
+    let range_end_f = sec_to_frame(
+        req.range_end_sec.unwrap_or(req.total_duration_sec),
+        fps,
+    )
+    .max(range_start_f + 1);
+    let range_start = frame_to_sec(range_start_f, fps);
+    let range_end = frame_to_sec(range_end_f, fps);
     let mut ass_temp_path: Option<PathBuf> = None;
     if let Some(ass_body) = compile_ass_script(
         &req.captions,
@@ -3170,6 +4364,23 @@ async fn spawn_export_ffmpeg(
     emit_progress: bool,
     video_only_chunk: bool,
 ) -> VektorResult<()> {
+    let fps = req.fps.clamp(15.0, 120.0);
+    let fps_rat = format_fps_rational(fps);
+    let range_start_f = sec_to_frame(req.range_start_sec.unwrap_or(0.0).max(0.0), fps).max(0);
+    let range_end_f = sec_to_frame(
+        req.range_end_sec.unwrap_or(req.total_duration_sec),
+        fps,
+    )
+    .max(range_start_f + 1);
+    let expected_frames = (range_end_f - range_start_f).max(1);
+    let h264_level = if (req.width as u64) * (req.height as u64) <= 1920 * 1080 && fps <= 30.5 {
+        "4.0"
+    } else if (req.width as u64) * (req.height as u64) <= 1920 * 1080 {
+        "4.2"
+    } else {
+        "5.1"
+    };
+
     let mut cmd = silent_tokio_command(&bins.ffmpeg, false);
     cmd.args(["-y", "-hide_banner", "-loglevel", "error", "-nostdin"]);
     cmd.args(["-filter_complex_threads", if video_only_chunk { "2" } else { "4" }]);
@@ -3181,11 +4392,11 @@ async fn spawn_export_ffmpeg(
         } else if !inp.is_image {
             cmd.args(["-threads", dec_threads]);
         }
-        if !inp.is_image && inp.seek_sec > 0.005 {
-            cmd.args(["-ss", &format!("{:.4}", inp.seek_sec)]);
+        if !inp.is_image && inp.seek_sec > 0.001 {
+            cmd.args(["-ss", &format!("{:.6}", inp.seek_sec)]);
         }
         if let Some(dur) = inp.read_dur_sec {
-            cmd.args(["-t", &format!("{:.4}", dur)]);
+            cmd.args(["-t", &format!("{:.6}", dur)]);
         }
         cmd.arg("-i").arg(&inp.path);
     }
@@ -3198,6 +4409,16 @@ async fn spawn_export_ffmpeg(
         cmd.arg("-an");
     }
 
+    // Strict CFR + exact integer frame count per chunk
+    cmd.args([
+        "-fps_mode",
+        "cfr",
+        "-r",
+        &fps_rat,
+        "-frames:v",
+        &expected_frames.to_string(),
+    ]);
+
     let qp = req.quality_qp.clamp(14, 34);
     match codec {
         "h264_amf" => {
@@ -3208,12 +4429,26 @@ async fn spawn_export_ffmpeg(
                 "ultralowlatency",
                 "-quality",
                 "speed",
+                "-profile:v",
+                "high",
+                "-level",
+                h264_level,
                 "-rc",
                 "cqp",
                 "-qp_i",
                 &qp.to_string(),
                 "-qp_p",
                 &(qp + 2).to_string(),
+                "-colorspace",
+                "bt709",
+                "-color_primaries",
+                "bt709",
+                "-color_trc",
+                "bt709",
+                "-color_range",
+                "tv",
+                "-bsf:v",
+                "h264_metadata=colour_primaries=1:transfer_characteristics=1:matrix_coefficients=1:video_full_range_flag=0",
                 "-video_track_timescale",
                 "60000",
             ]);
@@ -3234,6 +4469,16 @@ async fn spawn_export_ffmpeg(
                 &(qp + 2).to_string(),
                 "-tag:v",
                 "hvc1",
+                "-colorspace",
+                "bt709",
+                "-color_primaries",
+                "bt709",
+                "-color_trc",
+                "bt709",
+                "-color_range",
+                "tv",
+                "-bsf:v",
+                "hevc_metadata=colour_primaries=1:transfer_characteristics=1:matrix_coefficients=1:video_full_range_flag=0",
                 "-video_track_timescale",
                 "60000",
             ]);
@@ -3246,6 +4491,24 @@ async fn spawn_export_ffmpeg(
                 "veryfast",
                 "-crf",
                 &qp.to_string(),
+                "-pix_fmt",
+                "yuv420p",
+                "-profile:v",
+                "high",
+                "-level",
+                h264_level,
+                "-colorspace",
+                "bt709",
+                "-color_primaries",
+                "bt709",
+                "-color_trc",
+                "bt709",
+                "-color_range",
+                "tv",
+                "-x264-params",
+                "colorprim=bt709:transfer=bt709:colormatrix=bt709:fullrange=off",
+                "-bsf:v",
+                "h264_metadata=colour_primaries=1:transfer_characteristics=1:matrix_coefficients=1:video_full_range_flag=0",
                 "-video_track_timescale",
                 "60000",
             ]);
@@ -3254,6 +4517,10 @@ async fn spawn_export_ffmpeg(
 
     if has_audio {
         cmd.args([
+            "-ar",
+            "48000",
+            "-ac",
+            "2",
             "-c:a",
             "aac",
             "-b:a",
@@ -3483,6 +4750,8 @@ mod tests {
                     transition_out: None,
                     text: None,
                     graphic: None,
+                    effect: None,
+                    effects: vec![],
                 },
                 ExportClip {
                     id: "txt1".into(),
@@ -3524,12 +4793,16 @@ mod tests {
                         animation_duration_sec: 0.45,
                     }),
                     graphic: None,
+                    effect: None,
+                    effects: vec![],
                 },
             ],
             captions: vec![ExportCaption { id: "cap1".into(), start_sec: 1.0, end_sec: 3.0, text: "Subtitle".into(), words: vec![] }],
             background_fill: "black".into(),
             caption_style: Default::default(),
             draw_safe_zones: false,
+            audio_mode: "encode".into(),
+            loop_safe_fade_ms: 0,
         };
 
         let (inputs, map) = prepare_clip_inputs(&req, &reg, true, true);
@@ -3629,11 +4902,15 @@ mod tests {
                 transition_out: None,
                 text: None,
                 graphic: None,
+                effect: None,
+                effects: vec![],
             }],
             captions: vec![],
             background_fill: "black".into(),
             caption_style: Default::default(),
             draw_safe_zones: false,
+            audio_mode: "encode".into(),
+            loop_safe_fade_ms: 0,
         };
 
         // 1. Single-Scale SplitZoom only evaluates scale=eval=frame on 0..0.6s
@@ -3887,6 +5164,8 @@ mod tests {
                     transition_out: None,
                     text: None,
                     graphic: None,
+                    effect: None,
+                    effects: vec![],
                 },
                 ExportClip {
                     id: "game1".into(),
@@ -3911,6 +5190,8 @@ mod tests {
                     transition_out: None,
                     text: None,
                     graphic: None,
+                    effect: None,
+                    effects: vec![],
                 },
                 ExportClip {
                     id: "bgm1".into(),
@@ -3935,6 +5216,8 @@ mod tests {
                     transition_out: None,
                     text: None,
                     graphic: None,
+                    effect: None,
+                    effects: vec![],
                 },
                 ExportClip {
                     id: "sfx_boom".into(),
@@ -3959,12 +5242,16 @@ mod tests {
                     transition_out: None,
                     text: None,
                     graphic: None,
+                    effect: None,
+                    effects: vec![],
                 },
             ],
             captions: vec![],
             background_fill: "black".into(),
             caption_style: Default::default(),
             draw_safe_zones: true,
+            audio_mode: "encode".into(),
+            loop_safe_fade_ms: 0,
         };
 
         // 1. Shared 1440p source deduplicated to ONE FFmpeg video input + `split=2`!
@@ -3990,5 +5277,195 @@ mod tests {
         assert!(graph.contains("zoompan=z="), "constant-output zoompan panel fast-path missing");
         assert!(graph.contains("volume='if(between(t,5.9700,6.0000)"), "auto-silence-drop BGM ducking missing");
         assert!(graph.contains("color=0xEF4444@0.26"), "TikTok/Shorts safe-zone burn-in missing");
+    }
+
+    #[test]
+    fn isolates_v1_fx_track_before_v2_overlay_and_stamps_bt709() {
+        let mut reg = HashMap::new();
+        reg.insert(
+            "raw3d".into(),
+            MediaInfo {
+                id: "raw3d".into(),
+                content_hash: "raw3d".into(),
+                path: "C:/clips/raw3d.mp4".into(),
+                name: "raw3d.mp4".into(),
+                media_type: "video".into(),
+                duration_sec: 10.0,
+                width: 1080,
+                height: 1920,
+                fps: 30.0,
+                video_codec: Some("h264".into()),
+                pix_fmt: Some("yuv420p".into()),
+                bit_depth: 8,
+                bitrate_bps: 12_000_000,
+                file_size_bytes: 15_000_000,
+                audio_codec: Some("aac".into()),
+                audio_channels: 2,
+                sample_rate: 48000,
+                has_video: true,
+                has_audio: true,
+                needs_proxy: false,
+                is_av1: false,
+                is_4k: false,
+                proxy_status: "none".into(),
+                proxy_progress: 0.0,
+                proxy_path: None,
+                peaks_file: None,
+                sprite_file: None,
+                sprite_meta: None,
+            },
+        );
+        reg.insert(
+            "hud".into(),
+            MediaInfo {
+                id: "hud".into(),
+                content_hash: "hudpng".into(),
+                path: "C:/clips/hud.png".into(),
+                name: "hud.png".into(),
+                media_type: "image".into(),
+                duration_sec: 5.0,
+                width: 1080,
+                height: 1920,
+                fps: 30.0,
+                video_codec: Some("png".into()),
+                pix_fmt: Some("rgba".into()),
+                bit_depth: 8,
+                bitrate_bps: 0,
+                file_size_bytes: 200_000,
+                audio_codec: None,
+                audio_channels: 0,
+                sample_rate: 0,
+                has_video: true,
+                has_audio: false,
+                needs_proxy: false,
+                is_av1: false,
+                is_4k: false,
+                proxy_status: "none".into(),
+                proxy_progress: 0.0,
+                proxy_path: None,
+                peaks_file: None,
+                sprite_file: None,
+                sprite_meta: None,
+            },
+        );
+
+        let req = ExportRequest {
+            output_path: "C:/out_fx.mp4".into(),
+            mode: "full".into(),
+            width: 1080,
+            height: 1920,
+            fps: 30.0,
+            codec: "h264_amf".into(),
+            quality_qp: 20,
+            audio_bitrate_kbps: 256,
+            total_duration_sec: 10.0,
+            range_start_sec: None,
+            range_end_sec: None,
+            tracks: vec![
+                ExportTrack { id: "v1".into(), kind: "video".into(), order: 0, muted: false, solo: false, hidden: false, volume: 1.0, pan: 0.0, auto_silence_drop: false },
+                ExportTrack { id: "FX1".into(), kind: "fx".into(), order: 1, muted: false, solo: false, hidden: false, volume: 1.0, pan: 0.0, auto_silence_drop: false },
+                ExportTrack { id: "v2".into(), kind: "video".into(), order: 2, muted: false, solo: false, hidden: false, volume: 1.0, pan: 0.0, auto_silence_drop: false },
+            ],
+            clips: vec![
+                ExportClip {
+                    id: "c_v1".into(),
+                    track_id: "v1".into(),
+                    media_id: Some("raw3d".into()),
+                    kind: "video".into(),
+                    start_sec: 0.0,
+                    duration_sec: 10.0,
+                    source_in_sec: 0.0,
+                    speed: 1.0,
+                    volume: 1.0,
+                    muted: false,
+                    fade_in_sec: 0.0,
+                    fade_out_sec: 0.0,
+                    transform: ExportTransform { scale: 1.08, ..Default::default() },
+                    color: Default::default(),
+                    keyframes: Default::default(),
+                    chroma_key: Default::default(),
+                    mask: Default::default(),
+                    audio_fx: Default::default(),
+                    transition_in: None,
+                    transition_out: None,
+                    text: None,
+                    graphic: None,
+                    effect: None,
+                    effects: vec![],
+                },
+                ExportClip {
+                    id: "fx_hook".into(),
+                    track_id: "FX1".into(),
+                    media_id: None,
+                    kind: "effect".into(),
+                    start_sec: 0.0,
+                    duration_sec: 0.3,
+                    source_in_sec: 0.0,
+                    speed: 1.0,
+                    volume: 1.0,
+                    muted: true,
+                    fade_in_sec: 0.0,
+                    fade_out_sec: 0.0,
+                    transform: Default::default(),
+                    color: Default::default(),
+                    keyframes: Default::default(),
+                    chroma_key: Default::default(),
+                    mask: Default::default(),
+                    audio_fx: Default::default(),
+                    transition_in: None,
+                    transition_out: None,
+                    text: None,
+                    graphic: None,
+                    effect: Some(ExportEffectConfig {
+                        effect_type: "impact-burst".into(),
+                        intensity: 0.30,
+                        punch_scale: 1.055,
+                        easing: "easeOutBack".into(),
+                        target_track_id: None,
+                        scope: None,
+                    }),
+                    effects: vec![],
+                },
+                ExportClip {
+                    id: "c_hud".into(),
+                    track_id: "v2".into(),
+                    media_id: Some("hud".into()),
+                    kind: "image".into(),
+                    start_sec: 0.0,
+                    duration_sec: 10.0,
+                    source_in_sec: 0.0,
+                    speed: 1.0,
+                    volume: 1.0,
+                    muted: true,
+                    fade_in_sec: 0.0,
+                    fade_out_sec: 0.0,
+                    transform: Default::default(),
+                    color: Default::default(),
+                    keyframes: Default::default(),
+                    chroma_key: Default::default(),
+                    mask: Default::default(),
+                    audio_fx: Default::default(),
+                    transition_in: None,
+                    transition_out: None,
+                    text: None,
+                    graphic: None,
+                    effect: None,
+                    effects: vec![],
+                },
+            ],
+            captions: vec![],
+            background_fill: "black".into(),
+            caption_style: Default::default(),
+            draw_safe_zones: false,
+            audio_mode: "passthrough".into(),
+            loop_safe_fade_ms: 0,
+        };
+
+        let (inputs, map) = prepare_clip_inputs_ext(&req, &reg, true, InputMode::VideoOnly, &HashMap::new());
+        let (graph, _) = compile_filter_complex(&req, &inputs, &map, &reg, false, None);
+        let fx_pos = graph.find("fx_v1_0").expect("V1 FX split missing");
+        let hud_pos = graph.find("[vc1]").expect("V2 HUD overlay missing");
+        assert!(fx_pos < hud_pos, "V1 FX must execute BEFORE V2 HUD compositing for strict layer isolation!");
+        assert!(graph.contains("setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709"));
     }
 }
