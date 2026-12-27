@@ -2,7 +2,7 @@ use crate::media::cache::CacheManager;
 use serde::Serialize;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
-use sysinfo::{Pid, ProcessesToUpdate, System};
+use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
 use tauri::{AppHandle, Emitter};
 
 #[derive(Debug, Clone, Serialize)]
@@ -29,12 +29,20 @@ pub fn spawn_telemetry_loop(
         let mut sys = System::new();
         let own_pid = Pid::from_u32(std::process::id());
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(2));
+        let proc_refresh = ProcessRefreshKind::nothing().with_memory();
+        let mut tick_count: u64 = 0;
+        let mut cached_cache_stats = cache.stats();
 
         loop {
             interval.tick().await;
             sys.refresh_memory();
             sys.refresh_cpu_usage();
-            sys.refresh_processes(ProcessesToUpdate::All, true);
+            // Memory-only process refresh avoids reading cmdlines/env/disk I/O for 200+ Windows processes
+            sys.refresh_processes_specifics(ProcessesToUpdate::All, true, proc_refresh);
+            if tick_count % 5 == 0 {
+                cached_cache_stats = cache.stats();
+            }
+            tick_count = tick_count.wrapping_add(1);
 
             let total_ram_mb = sys.total_memory() / (1024 * 1024);
             let used_ram_mb = sys.used_memory() / (1024 * 1024);
@@ -65,7 +73,7 @@ pub fn spawn_telemetry_loop(
 
             let app_ram_mb = app_bytes / (1024 * 1024);
             let cpu_usage_pct = (sys.global_cpu_usage() * 10.0).round() / 10.0;
-            let cache_stats = cache.stats();
+            let cache_stats = &cached_cache_stats;
 
             // Memory Pressure Guard tailored to 8 GB Windows 11 systems
             let memory_pressure = if free_ram_mb < 400 {

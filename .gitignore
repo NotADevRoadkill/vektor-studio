@@ -8,6 +8,8 @@ tools/ffmpeg/
 tools/_ffmpeg_tmp/
 tools/yt-dlp/
 tools/.venv-whisper/
+tools/.venv-track/
+tools/models/
 .vektor_cache/
 *.vektor.autosave
 

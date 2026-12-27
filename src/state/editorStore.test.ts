@@ -281,4 +281,46 @@ describe('editorStore timeline & magnetic engine', () => {
     expect(proj.captionStyle?.preset).toBe('hyper-meme');
     expect(proj.captionStyle?.uppercase).toBe(true);
   });
+
+  it('bakes and clears motion track keyframes undoably and binary-searches dense tracks accurately', () => {
+    const st = useEditorStore.getState();
+    st.appendMediaToTimeline('m1');
+    const clipId = useEditorStore.getState().clips[0].id;
+
+    const kfsX = Array.from({ length: 41 }, (_, i) => ({
+      id: `mtx_${i}`,
+      timeOffsetSec: i * 0.1,
+      value: -0.5 + i * 0.025,
+      easing: 'linear' as const,
+    }));
+    const kfsY = Array.from({ length: 41 }, (_, i) => ({
+      id: `mty_${i}`,
+      timeOffsetSec: i * 0.1,
+      value: 0.4 - i * 0.02,
+      easing: 'linear' as const,
+    }));
+
+    useEditorStore.getState().applyMotionTrackKeyframes(clipId, kfsX, kfsY);
+    const tracked = useEditorStore.getState().clips[0];
+    expect(tracked.keyframes.x?.length).toBe(41);
+    expect(tracked.keyframes.y?.length).toBe(41);
+    // Exact O(log N) midpoint & edge checks
+    expect(evaluateKeyframedValue(tracked, 'x', -0.5)).toBeCloseTo(-0.5, 5);
+    expect(evaluateKeyframedValue(tracked, 'x', 2.05)).toBeCloseTo(-0.5 + 20.5 * 0.025, 5);
+    expect(evaluateKeyframedValue(tracked, 'y', 2.05)).toBeCloseTo(0.4 - 20.5 * 0.02, 5);
+    expect(evaluateKeyframedValue(tracked, 'x', 9.9)).toBeCloseTo(0.5, 5);
+
+    // Single Ctrl+Z reverts the entire baked track cleanly
+    useEditorStore.getState().undo();
+    expect(useEditorStore.getState().clips[0].keyframes.x).toBeUndefined();
+    expect(useEditorStore.getState().clips[0].keyframes.y).toBeUndefined();
+
+    // Redo restores, then Clear Track removes X/Y undoably
+    useEditorStore.getState().redo();
+    expect(useEditorStore.getState().clips[0].keyframes.x?.length).toBe(41);
+    useEditorStore.getState().clearMotionTrackKeyframes(clipId);
+    expect(useEditorStore.getState().clips[0].keyframes.x).toBeUndefined();
+    useEditorStore.getState().undo();
+    expect(useEditorStore.getState().clips[0].keyframes.x?.length).toBe(41);
+  });
 });

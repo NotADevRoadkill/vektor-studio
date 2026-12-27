@@ -20,6 +20,7 @@ import {
 } from '../state/editorStore';
 import { ColorWheel } from './ColorWheel';
 import { ColorScopes } from './ColorScopes';
+import { MotionTrackSection } from './MotionTrackSection';
 import { parseCubeLutText, setCachedCubeLut } from '../lib/cubeLut';
 import { pickCubeLutFile, readTextFile } from '../lib/tauriBridge';
 import {
@@ -381,6 +382,11 @@ export const Inspector: React.FC = () => {
                     </div>
                   ))}
                 </div>
+
+                {(clip.kind === 'video' ||
+                  clip.kind === 'image' ||
+                  clip.kind === 'text' ||
+                  clip.kind === 'graphic') && <MotionTrackSection clip={clip} />}
               </>
             )}
 
@@ -1313,6 +1319,10 @@ export const Inspector: React.FC = () => {
                       </span>
                     </div>
                   </div>
+                )}
+
+                {(clip.kind === 'text' || clip.kind === 'graphic') && (
+                  <MotionTrackSection clip={clip} />
                 )}
               </>
             )}

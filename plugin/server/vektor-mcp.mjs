@@ -136,6 +136,18 @@ function getBinaries() {
     transcribeScript: findFirstExisting([
       path.join(WORKSPACE, 'tools', 'transcribe.py'),
     ]),
+    trackPython: findFirstExisting([
+      path.join(WORKSPACE, 'tools', '.venv-track', 'Scripts', 'python.exe'),
+    ]),
+    trackScript: findFirstExisting([
+      path.join(WORKSPACE, 'tools', 'track_motion.py'),
+    ]),
+    trackHandModel: findFirstExisting([
+      path.join(WORKSPACE, 'tools', 'models', 'hand_landmarker.task'),
+    ]),
+    trackFaceModel: findFirstExisting([
+      path.join(WORKSPACE, 'tools', 'models', 'blaze_face_short_range.tflite'),
+    ]),
   };
 }
 
@@ -1081,6 +1093,147 @@ function computeSplitPanelTransform(srcW, srcH, outW, outH, srcRect, panelRect, 
   };
 }
 
+function clampNum(v, lo, hi) {
+  return Math.max(lo, Math.min(hi, v));
+}
+
+function round4(v) {
+  return Math.round(v * 10000) / 10000;
+}
+
+function evalClipKeyframeMcp(clip, prop, localTimeSec) {
+  const kfs = clip.keyframes && clip.keyframes[prop];
+  const baseVal = clip.transform && clip.transform[prop] !== undefined ? Number(clip.transform[prop]) : (prop === 'scale' || prop === 'opacity' ? 1 : 0);
+  if (!Array.isArray(kfs) || kfs.length === 0) return baseVal;
+  const arr = [...kfs].sort((a, b) => a.timeOffsetSec - b.timeOffsetSec);
+  if (arr.length === 1 || localTimeSec <= arr[0].timeOffsetSec) return arr[0].value;
+  if (localTimeSec >= arr[arr.length - 1].timeOffsetSec) return arr[arr.length - 1].value;
+  let lo = 0;
+  let hi = arr.length - 2;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    if (localTimeSec < arr[mid].timeOffsetSec) hi = mid - 1;
+    else if (localTimeSec > arr[mid + 1].timeOffsetSec) lo = mid + 1;
+    else { lo = mid; break; }
+  }
+  const a = arr[lo];
+  const b = arr[lo + 1];
+  const span = Math.max(1e-5, b.timeOffsetSec - a.timeOffsetSec);
+  let t = (localTimeSec - a.timeOffsetSec) / span;
+  if (b.easing === 'easeInOut') t = t < 0.5 ? 2 * t * t : 1 - Math.pow(-2 * t + 2, 2) / 2;
+  else if (b.easing === 'easeOut') t = 1 - Math.pow(1 - t, 3);
+  else if (b.easing === 'easeOutBack') t = 1 + 2.70158 * Math.pow(t - 1, 3) + 1.70158 * Math.pow(t - 1, 2);
+  return a.value + (b.value - a.value) * t;
+}
+
+/**
+ * Shared coordinate mapper matching src/lib/motionTrackCoords.ts, WebGLCompositor.ts, and pipeline.rs:
+ * source-frame (u, v) in [0..1] -> sequence canvas (0..1) -> target clip ClipTransform (-1..1).
+ */
+function mapTrackSamplesToClipKeyframes(samples, opts) {
+  const {
+    sourceClip,
+    targetClip,
+    srcWidth,
+    srcHeight,
+    canvasWidth,
+    canvasHeight,
+    overlapStartSec,
+    offset = [0, 0],
+    trackScale = false,
+    clampToSafeZone = true,
+  } = opts;
+
+  const speed = clampNum(Number(sourceClip.speed || 1), 0.25, 4.0);
+  const sw = Math.max(1, Number(srcWidth || canvasWidth || 1920));
+  const sh = Math.max(1, Number(srcHeight || canvasHeight || 1080));
+  const ow = Math.max(1, Number(canvasWidth || 1920));
+  const oh = Math.max(1, Number(canvasHeight || 1080));
+  const safe = oh > ow
+    ? { minU: 0.08, maxU: 0.82, minV: 0.12, maxV: 0.78 }
+    : { minU: 0.06, maxU: 0.94, minV: 0.06, maxV: 0.94 };
+
+  let anchorU = 0.5;
+  let anchorV = 0.5;
+  if (targetClip.kind === 'text' && targetClip.text) {
+    anchorU = clampNum(Number(targetClip.text.x ?? 0.5), 0, 1);
+    anchorV = clampNum(Number(targetClip.text.y ?? 0.5), 0, 1);
+  } else if (targetClip.kind === 'graphic' && targetClip.graphic?.template === 'pill-badge' && targetClip.graphic.pill) {
+    anchorU = clampNum(Number(targetClip.graphic.pill.xPosition ?? 0.5), 0, 1);
+    anchorV = clampNum(Number(targetClip.graphic.pill.yPosition ?? 0.3833), 0, 1);
+  }
+
+  const baseTargetScale = clampNum(Number(targetClip.transform?.scale ?? 1), 0.05, 4.0);
+  const sorted = [...samples].sort((a, b) => a.t - b.t);
+  const keyframesX = [];
+  const keyframesY = [];
+  const keyframesScale = [];
+  let lastT = -1;
+
+  for (let i = 0; i < sorted.length; i++) {
+    const s = sorted[i];
+    const timelineSec = overlapStartSec + s.t / speed;
+    const timeOffsetSec = round4(clampNum(timelineSec - targetClip.startSec, 0, Math.max(0, targetClip.durationSec)));
+    if (lastT >= 0 && Math.abs(timeOffsetSec - lastT) < 0.001) continue;
+    lastT = timeOffsetSec;
+
+    const srcLocalT = clampNum(timelineSec - sourceClip.startSec, 0, Math.max(0, sourceClip.durationSec));
+    const tr = sourceClip.transform || defaultTransform();
+    const cl = clampNum(Number(tr.cropLeft || 0), 0, 0.94);
+    const cr = clampNum(Number(tr.cropRight || 0), 0, Math.max(0, 0.95 - cl));
+    const ct = clampNum(Number(tr.cropTop || 0), 0, 0.94);
+    const cb = clampNum(Number(tr.cropBottom || 0), 0, Math.max(0, 0.95 - ct));
+    const visW = Math.max(0.05, 1 - cl - cr);
+    const visH = Math.max(0.05, 1 - ct - cb);
+    const cw = sw * visW;
+    const ch = sh * visH;
+    const srcScale = clampNum(evalClipKeyframeMcp(sourceClip, 'scale', srcLocalT), 0.05, 8.0);
+    const srcX = evalClipKeyframeMcp(sourceClip, 'x', srcLocalT);
+    const srcY = evalClipKeyframeMcp(sourceClip, 'y', srcLocalT);
+    const srcRot = evalClipKeyframeMcp(sourceClip, 'rotation', srcLocalT);
+
+    const fitRatio = Math.min(ow / cw, oh / ch);
+    const scaledW = cw * fitRatio * srcScale;
+    const scaledH = ch * fitRatio * srcScale;
+    let rx = ((s.x - cl) / visW - 0.5) * scaledW;
+    let ry = ((s.y - ct) / visH - 0.5) * scaledH;
+    if (Math.abs(srcRot) > 1e-4) {
+      const rad = (srcRot * Math.PI) / 180;
+      const c = Math.cos(rad);
+      const sn = Math.sin(rad);
+      const nx = rx * c - ry * sn;
+      const ny = rx * sn + ry * c;
+      rx = nx;
+      ry = ny;
+    }
+
+    const cx = ow * (0.5 + srcX * 0.5);
+    const cy = oh * (0.5 + srcY * 0.5);
+    let canvasU = (cx + rx) / ow + (Number(offset[0]) || 0) * 0.5;
+    let canvasV = (cy + ry) / oh + (Number(offset[1]) || 0) * 0.5;
+    if (clampToSafeZone) {
+      canvasU = clampNum(canvasU, safe.minU, safe.maxU);
+      canvasV = clampNum(canvasV, safe.minV, safe.maxV);
+    } else {
+      canvasU = clampNum(canvasU, -0.5, 1.5);
+      canvasV = clampNum(canvasV, -0.5, 1.5);
+    }
+
+    keyframesX.push({ id: uid('mt'), timeOffsetSec, value: round4((canvasU - anchorU) * 2), easing: 'linear' });
+    keyframesY.push({ id: uid('mt'), timeOffsetSec, value: round4((canvasV - anchorV) * 2), easing: 'linear' });
+    if (trackScale && Number.isFinite(Number(s.scale))) {
+      keyframesScale.push({
+        id: uid('mt'),
+        timeOffsetSec,
+        value: round4(clampNum(baseTargetScale * Number(s.scale), 0.05, 4.0)),
+        easing: 'linear',
+      });
+    }
+  }
+
+  return { keyframesX, keyframesY, keyframesScale };
+}
+
 async function readProject(projectPath) {
   const abs = resolveProjectPath(projectPath);
   const raw = await fsp.readFile(abs, 'utf8');
@@ -1175,37 +1328,105 @@ async function loadTimingsFile(timingsJsonPath, defaultFps = 30) {
   const parsed = JSON.parse(await fsp.readFile(abs, 'utf8'));
   const fps = Number(parsed.fps || defaultFps || 30);
 
-  // Extract normalized words list from any common schema
-  const rawWords = [];
+  const normalizeWord = (w, offsetSec = 0, sceneIndex = null) => {
+    if (!w || typeof w !== 'object') return null;
+    const text = String(w.word ?? w.text ?? '').trim();
+    const rawS =
+      w.startSec ??
+      w.start_sec ??
+      w.start ??
+      w.tStart ??
+      (w.startFrame !== undefined ? Number(w.startFrame) / fps : NaN);
+    const rawE =
+      w.endSec ??
+      w.end_sec ??
+      w.end ??
+      w.tEnd ??
+      (w.endFrame !== undefined ? Number(w.endFrame) / fps : NaN);
+    const s = Number(rawS);
+    if (!text || !Number.isFinite(s)) return null;
+    const e = Number.isFinite(Number(rawE)) ? Number(rawE) : s + 0.05;
+    const startSec = Math.round((s + offsetSec) * 10000) / 10000;
+    const endSec = Math.round((e + offsetSec) * 10000) / 10000;
+    return sceneIndex !== null ? { word: text, startSec, endSec, sceneIndex } : { word: text, startSec, endSec };
+  };
+
+  // Extract normalized words list from any common schema (flat words[], nested scenes[].words, cues[], segments[])
+  let words = [];
   if (Array.isArray(parsed)) {
-    rawWords.push(...parsed);
-  } else if (Array.isArray(parsed.words)) {
-    rawWords.push(...parsed.words);
+    words = parsed.map((w) => normalizeWord(w, 0)).filter(Boolean);
+  } else if (Array.isArray(parsed.words) && parsed.words.length > 0) {
+    words = parsed.words.map((w) => normalizeWord(w, 0)).filter(Boolean);
+  } else if (Array.isArray(parsed.scenes)) {
+    let cursorSec = 0;
+    parsed.scenes.forEach((sc, idx) => {
+      if (!sc || typeof sc !== 'object') return;
+      const explicitFrame = sc.startFrame ?? sc.start_frame ?? sc.frame;
+      const explicitSec = sc.startSec ?? sc.start_sec ?? sc.start ?? sc.timeSec ?? sc.t;
+      const scStartSec = Number.isFinite(Number(explicitSec))
+        ? Number(explicitSec)
+        : Number.isFinite(Number(explicitFrame))
+          ? Number(explicitFrame) / fps
+          : cursorSec;
+      const explicitDurSec =
+        sc.durationSec ??
+        sc.duration_sec ??
+        sc.duration ??
+        (sc.durationFrames !== undefined ? Number(sc.durationFrames) / fps : NaN);
+      const scDurSec = Number.isFinite(Number(explicitDurSec)) ? Number(explicitDurSec) : NaN;
+
+      if (Array.isArray(sc.words) && sc.words.length > 0) {
+        // Default: scene-relative word timestamps (scene.startSec + word.startSec).
+        // Auto-detect already-absolute word timestamps if wordsAreAbsolute is set or max end exceeds scene duration.
+        let isAbsolute = Boolean(parsed.wordsAreAbsolute || sc.wordsAreAbsolute);
+        if (!isAbsolute && scStartSec > 0 && Number.isFinite(scDurSec) && scDurSec > 0) {
+          const parsedRaw = sc.words.map((w) => normalizeWord(w, 0)).filter(Boolean);
+          if (parsedRaw.length > 0) {
+            const minStart = Math.min(...parsedRaw.map((w) => w.startSec));
+            const maxEnd = Math.max(...parsedRaw.map((w) => w.endSec));
+            if (minStart >= scStartSec - 0.05 && maxEnd > scDurSec + 0.25) {
+              isAbsolute = true;
+            }
+          }
+        }
+        const offset = isAbsolute ? 0 : scStartSec;
+        for (const w of sc.words) {
+          const nw = normalizeWord(w, offset, idx);
+          if (nw) words.push(nw);
+        }
+      }
+      if (Number.isFinite(scDurSec) && scDurSec > 0) {
+        cursorSec = scStartSec + scDurSec;
+      }
+    });
   } else if (Array.isArray(parsed.cues)) {
     for (const c of parsed.cues) {
-      if (Array.isArray(c.words)) rawWords.push(...c.words);
+      if (Array.isArray(c.words)) {
+        for (const w of c.words) {
+          const nw = normalizeWord(w, 0);
+          if (nw) words.push(nw);
+        }
+      }
     }
   } else if (Array.isArray(parsed.segments)) {
     for (const s of parsed.segments) {
-      if (Array.isArray(s.words)) rawWords.push(...s.words);
+      if (Array.isArray(s.words)) {
+        for (const w of s.words) {
+          const nw = normalizeWord(w, 0);
+          if (nw) words.push(nw);
+        }
+      }
     }
   }
-  const words = rawWords
-    .map((w) => {
-      const text = String(w.word ?? w.text ?? '').trim();
-      const s = Number(w.startSec ?? w.start_sec ?? w.start ?? w.tStart ?? NaN);
-      const e = Number(w.endSec ?? w.end_sec ?? w.end ?? w.tEnd ?? s + 0.05);
-      if (!text || !Number.isFinite(s)) return null;
-      return { word: text, startSec: s, endSec: Number.isFinite(e) ? e : s + 0.05 };
-    })
-    .filter(Boolean);
+  words.sort((a, b) => a.startSec - b.startSec);
 
-  // Extract scene boundaries (startFrame / startSec)
+  // Extract scene boundaries (startFrame / startSec / cumulative durationSec)
   const rawScenes = Array.isArray(parsed.scenes)
     ? parsed.scenes
     : Array.isArray(parsed.cuts)
       ? parsed.cuts
       : [];
+  let sceneCursorSec = 0;
   const scenes = rawScenes
     .map((sc, idx) => {
       if (typeof sc === 'number') {
@@ -1218,17 +1439,28 @@ async function loadTimingsFile(timingsJsonPath, defaultFps = 30) {
       }
       const explicitFrame = sc.startFrame ?? sc.start_frame ?? sc.frame;
       const explicitSec = sc.startSec ?? sc.start_sec ?? sc.start ?? sc.timeSec ?? sc.t;
+      const explicitDurSec =
+        sc.durationSec ??
+        sc.duration_sec ??
+        sc.duration ??
+        (sc.durationFrames !== undefined ? Number(sc.durationFrames) / fps : NaN);
       const expectedFrame = Number.isFinite(Number(explicitFrame))
         ? Math.round(Number(explicitFrame))
         : Number.isFinite(Number(explicitSec))
           ? Math.round(Number(explicitSec) * fps)
-          : null;
+          : Number.isFinite(Number(explicitDurSec))
+            ? Math.round(sceneCursorSec * fps)
+            : null;
       if (expectedFrame === null) return null;
+      const expectedSec = Math.round((expectedFrame / fps) * 10000) / 10000;
+      if (Number.isFinite(Number(explicitDurSec)) && Number(explicitDurSec) > 0) {
+        sceneCursorSec = expectedSec + Number(explicitDurSec);
+      }
       return {
         sceneIndex: idx,
         label: String(sc.label || sc.name || sc.id || `scene_${idx}`),
         expectedFrame,
-        expectedSec: Math.round((expectedFrame / fps) * 10000) / 10000,
+        expectedSec,
       };
     })
     .filter(Boolean);
@@ -1457,6 +1689,219 @@ async function probeRenderedOutput(bins, outPath) {
 }
 
 /**
+ * Sync final rendered MP4 telemetry (bytes/sizeMb, durationSec, nbFrames, LUFS, truePeakDbtp, stereo, color VUI)
+ * back into external pipeline artifacts such as `qa_report.json` and `POSTING_KIT.md`.
+ */
+async function syncTelemetryArtifacts(outputPath, telemetry, opts = {}) {
+  if (!telemetry) return null;
+  const result = {};
+  const bytes = Number.isFinite(telemetry.bytes) ? telemetry.bytes : null;
+  const sizeMb = bytes !== null ? Math.round((bytes / (1024 * 1024)) * 100) / 100 : null;
+  const durationSec = Number.isFinite(telemetry.durationSec) ? telemetry.durationSec : null;
+  const nbFrames = Number.isFinite(telemetry.nbFrames) ? telemetry.nbFrames : null;
+  const lufs = Number.isFinite(telemetry.lufs) ? telemetry.lufs : null;
+  const truePeakDbtp = Number.isFinite(telemetry.truePeakDbtp) ? telemetry.truePeakDbtp : null;
+
+  if (opts.syncQaReportPath) {
+    const absQa = resolveProjectPath(opts.syncQaReportPath);
+    await fsp.mkdir(path.dirname(absQa), { recursive: true });
+    let doc = {};
+    if (fs.existsSync(absQa)) {
+      try {
+        doc = JSON.parse(await fsp.readFile(absQa, 'utf8'));
+        if (!doc || typeof doc !== 'object' || Array.isArray(doc)) doc = {};
+      } catch {
+        doc = {};
+      }
+    }
+
+    const updatedKeys = [];
+    const patchMatchingKeys = (target, prefix = '') => {
+      if (!target || typeof target !== 'object' || Array.isArray(target)) return;
+      const setIfPresent = (keys, val) => {
+        if (val === null || val === undefined) return;
+        for (const k of keys) {
+          if (Object.prototype.hasOwnProperty.call(target, k)) {
+            target[k] = val;
+            updatedKeys.push(prefix ? `${prefix}.${k}` : k);
+          }
+        }
+      };
+      setIfPresent(['finalVideoPath', 'finalOutputPath', 'outputPath', 'videoPath', 'mp4Path'], outputPath);
+      setIfPresent(['bytes', 'fileSizeBytes', 'sizeBytes', 'file_size_bytes'], bytes);
+      setIfPresent(['sizeMb', 'sizeMB', 'fileSizeMb', 'fileSizeMB', 'file_size_mb'], sizeMb);
+      setIfPresent(['durationSec', 'durationSeconds', 'duration', 'duration_sec'], durationSec);
+      setIfPresent(['nbFrames', 'frameCount', 'frames', 'nb_frames'], nbFrames);
+      setIfPresent(['lufs', 'integratedLufs', 'loudnessLufs', 'integrated_lufs'], lufs);
+      setIfPresent(['truePeakDbtp', 'truePeakDb', 'truePeak', 'true_peak_dbtp'], truePeakDbtp);
+      if (telemetry.lrBalanceDb !== undefined) setIfPresent(['lrBalanceDb', 'stereoDiffDb'], telemetry.lrBalanceDb);
+      if (telemetry.lrDiffRmsDb !== undefined) setIfPresent(['lrDiffRmsDb', 'lr_diff_rms_db'], telemetry.lrDiffRmsDb);
+      if (telemetry.codec) setIfPresent(['codec'], telemetry.codec);
+      if (telemetry.profile) setIfPresent(['profile'], telemetry.profile);
+      if (telemetry.pixFmt) setIfPresent(['pixFmt', 'pix_fmt'], telemetry.pixFmt);
+      if (telemetry.colorSpace) setIfPresent(['colorSpace', 'color_space'], telemetry.colorSpace);
+      if (telemetry.colorPrimaries) setIfPresent(['colorPrimaries', 'color_primaries'], telemetry.colorPrimaries);
+      if (telemetry.colorTransfer) setIfPresent(['colorTransfer', 'color_transfer'], telemetry.colorTransfer);
+      if (telemetry.colorRange) setIfPresent(['colorRange', 'color_range'], telemetry.colorRange);
+    };
+
+    patchMatchingKeys(doc);
+    for (const sub of ['video', 'audio', 'file', 'render', 'output', 'metrics', 'summary', 'broadcast', 'qc']) {
+      if (doc[sub] && typeof doc[sub] === 'object' && !Array.isArray(doc[sub])) {
+        patchMatchingKeys(doc[sub], sub);
+      }
+    }
+
+    doc.vektorTelemetry = {
+      syncedAt: new Date().toISOString(),
+      outputPath,
+      bytes,
+      sizeMb,
+      durationSec,
+      nbFrames,
+      codec: telemetry.codec ?? null,
+      profile: telemetry.profile ?? null,
+      level: telemetry.level ?? null,
+      pixFmt: telemetry.pixFmt ?? null,
+      colorRange: telemetry.colorRange ?? null,
+      colorSpace: telemetry.colorSpace ?? null,
+      colorPrimaries: telemetry.colorPrimaries ?? null,
+      colorTransfer: telemetry.colorTransfer ?? null,
+      lufs,
+      truePeakDbtp,
+      ...(telemetry.lrBalanceDb !== undefined ? { lrBalanceDb: telemetry.lrBalanceDb } : {}),
+      ...(telemetry.lrDiffRmsDb !== undefined ? { lrDiffRmsDb: telemetry.lrDiffRmsDb } : {}),
+      ...(telemetry.pass !== undefined ? { qcPass: telemetry.pass, qcFailures: telemetry.failures || [] } : {}),
+    };
+
+    const tmpQa = `${absQa}.tmp`;
+    await fsp.writeFile(tmpQa, `${JSON.stringify(doc, null, 2)}\n`, 'utf8');
+    await fsp.rename(tmpQa, absQa);
+    result.qaReport = { path: absQa, updatedKeys };
+  }
+
+  if (opts.syncPostingKitPath) {
+    const absKit = resolveProjectPath(opts.syncPostingKitPath);
+    await fsp.mkdir(path.dirname(absKit), { recursive: true });
+    let md = fs.existsSync(absKit) ? await fsp.readFile(absKit, 'utf8') : '# Posting Kit\n';
+    const updatedFields = [];
+
+    const replaceFirst = (regex, replacer, fieldName) => {
+      if (regex.test(md)) {
+        md = md.replace(regex, replacer);
+        updatedFields.push(fieldName);
+        return true;
+      }
+      return false;
+    };
+
+    if (sizeMb !== null) {
+      const sizeStr = `${sizeMb.toFixed(2)} MB`;
+      const sizeWithBytes = bytes !== null ? `${sizeStr} (${bytes.toLocaleString('en-US')} bytes)` : sizeStr;
+      // Match markdown table row or bullet/label line for File Size / Size
+      replaceFirst(
+        /^(\|\s*(?:\*\*)?(?:File\s*Size|Size|Final\s*Size)(?:\*\*)?\s*\|\s*)([^|\r\n]+?)(\s*\|)/im,
+        (_, pre, val, post) => `${pre}${/bytes/i.test(val) ? sizeWithBytes : sizeStr}${post}`,
+        'fileSize'
+      ) ||
+        replaceFirst(
+          /^(\s*(?:[-*]\s*)?(?:\*\*)?(?:File\s*Size|Size|Final\s*Size)(?:\*\*)?\s*:\s*(?:\*\*)?\s*)([^\r\n]+)$/im,
+          (_, pre, val) => `${pre}${/bytes/i.test(val) ? sizeWithBytes : sizeStr}`,
+          'fileSize'
+        );
+    }
+
+    if (durationSec !== null) {
+      const durStr = `${durationSec.toFixed(2)}s`;
+      replaceFirst(
+        /^(\|\s*(?:\*\*)?(?:Duration|Length|Runtime)(?:\*\*)?\s*\|\s*)([^|\r\n]+?)(\s*\|)/im,
+        (_, pre, _val, post) => `${pre}${durStr}${post}`,
+        'duration'
+      ) ||
+        replaceFirst(
+          /^(\s*(?:[-*]\s*)?(?:\*\*)?(?:Duration|Length|Runtime)(?:\*\*)?\s*:\s*(?:\*\*)?\s*)([^\r\n]+)$/im,
+          (_, pre) => `${pre}${durStr}`,
+          'duration'
+        );
+    }
+
+    if (truePeakDbtp !== null) {
+      const tpStr = `${truePeakDbtp.toFixed(2)} dBTP`;
+      replaceFirst(
+        /^(\|\s*(?:\*\*)?(?:True\s*Peak|Peak)(?:\*\*)?\s*\|\s*)([^|\r\n]+?)(\s*\|)/im,
+        (_, pre, _val, post) => `${pre}${tpStr}${post}`,
+        'truePeak'
+      ) ||
+        replaceFirst(
+          /^(\s*(?:[-*]\s*)?(?:\*\*)?(?:True\s*Peak)(?:\*\*)?\s*:\s*(?:\*\*)?\s*)([^\r\n]+)$/im,
+          (_, pre) => `${pre}${tpStr}`,
+          'truePeak'
+        );
+    }
+
+    if (lufs !== null) {
+      const lufsStr = `${lufs.toFixed(1)} LUFS`;
+      replaceFirst(
+        /^(\|\s*(?:\*\*)?(?:Integrated\s*Loudness|Loudness|LUFS)(?:\*\*)?\s*\|\s*)([^|\r\n]+?)(\s*\|)/im,
+        (_, pre, _val, post) => `${pre}${lufsStr}${post}`,
+        'lufs'
+      ) ||
+        replaceFirst(
+          /^(\s*(?:[-*]\s*)?(?:\*\*)?(?:Integrated\s*Loudness|Loudness|LUFS)(?:\*\*)?\s*:\s*(?:\*\*)?\s*)([^\r\n]+)$/im,
+          (_, pre) => `${pre}${lufsStr}`,
+          'lufs'
+        );
+    }
+
+    if (outputPath) {
+      replaceFirst(
+        /^(\|\s*(?:\*\*)?(?:Final\s*Video|Final\s*MP4|Output\s*File|Video\s*File|File|MP4)(?:\*\*)?\s*\|\s*)(`?[^|\r\n]*\.mp4`?)(\s*\|)/im,
+        (_, pre, val, post) => `${pre}${val.startsWith('`') ? `\`${outputPath}\`` : outputPath}${post}`,
+        'outputPath'
+      ) ||
+        replaceFirst(
+          /^(\s*(?:[-*]\s*)?(?:\*\*)?(?:Final\s*Video|Final\s*MP4|Output\s*File|Video\s*File|MP4)(?:\*\*)?\s*:\s*(?:\*\*)?\s*)(`?[^\r\n]*\.mp4`?)$/im,
+          (_, pre, val) => `${pre}${val.startsWith('`') ? `\`${outputPath}\`` : outputPath}`,
+          'outputPath'
+        );
+    }
+
+    // Maintain an idempotent marker block if it already exists or if any core field wasn't matched inline
+    const hasCoreInline =
+      updatedFields.includes('fileSize') &&
+      updatedFields.includes('duration') &&
+      (truePeakDbtp === null || updatedFields.includes('truePeak'));
+    const markerRe = /<!-- vektor-telemetry:start -->[\s\S]*?<!-- vektor-telemetry:end -->/;
+    if (markerRe.test(md) || !hasCoreInline) {
+      const blockLines = [
+        '<!-- vektor-telemetry:start -->',
+        '## Vektor Final Render Telemetry',
+        `- **Output:** \`${outputPath}\``,
+        ...(sizeMb !== null ? [`- **File Size:** ${sizeMb.toFixed(2)} MB (${bytes.toLocaleString('en-US')} bytes)`] : []),
+        ...(durationSec !== null ? [`- **Duration:** ${durationSec.toFixed(2)}s${nbFrames !== null ? ` (${nbFrames} frames)` : ''}`] : []),
+        ...(lufs !== null ? [`- **Loudness:** ${lufs.toFixed(1)} LUFS`] : []),
+        ...(truePeakDbtp !== null ? [`- **True Peak:** ${truePeakDbtp.toFixed(2)} dBTP`] : []),
+        '<!-- vektor-telemetry:end -->',
+      ];
+      const block = blockLines.join('\n');
+      if (markerRe.test(md)) {
+        md = md.replace(markerRe, block);
+      } else {
+        md = `${md.trimEnd()}\n\n${block}\n`;
+      }
+      if (!updatedFields.includes('telemetryBlock')) updatedFields.push('telemetryBlock');
+    }
+
+    const tmpKit = `${absKit}.tmp`;
+    await fsp.writeFile(tmpKit, md, 'utf8');
+    await fsp.rename(tmpKit, absKit);
+    result.postingKit = { path: absKit, updatedFields };
+  }
+
+  return Object.keys(result).length > 0 ? result : null;
+}
+
+/**
  * Phase 3.1: `vektor_preflight_qc` — Streaming (<150 MB RAM, ~3-6s) deterministic broadcast & sync gate.
  */
 async function runPreflightQc(bins, opts) {
@@ -1494,6 +1939,7 @@ async function runPreflightQc(bins, opts) {
     let sumL2 = 0;
     let sumR2 = 0;
     let sumLR = 0;
+    let sumDiff2 = 0;
     let totalFrames = 0;
     const edgeSamples = 240; // 5ms @ 48 kHz
     let startMaxSample = 0;
@@ -1517,6 +1963,8 @@ async function runPreflightQc(bins, opts) {
         sumL2 += l * l;
         sumR2 += r * r;
         sumLR += l * r;
+        const diff = l - r;
+        sumDiff2 += diff * diff;
         const m = al > ar ? al : ar;
         if (totalFrames < edgeSamples && m > startMaxSample) startMaxSample = m;
         eofRing[eofRingPos] = m;
@@ -1554,10 +2002,16 @@ async function runPreflightQc(bins, opts) {
       for (let i = 0; i < eofRingCount; i++) {
         if (eofRing[i] > eofMaxSample) eofMaxSample = eofRing[i];
       }
-      const stereoDiffDb =
+      const lrBalanceDb =
         sumL2 > 1e-12 && sumR2 > 1e-12
           ? Math.round(10 * Math.log10(sumL2 / sumR2) * 100) / 100
           : 0;
+      const diffRms = totalFrames > 0 ? Math.sqrt(sumDiff2 / totalFrames) : 0;
+      const lrDiffRmsDb =
+        diffRms > 1e-6
+          ? Math.round(20 * Math.log10(diffRms) * 100) / 100
+          : -120;
+      const stereoDiffDb = lrBalanceDb;
       const stereoCorr =
         sumL2 > 1e-12 && sumR2 > 1e-12
           ? Math.round((sumLR / Math.sqrt(sumL2 * sumR2)) * 10000) / 10000
@@ -1566,6 +2020,8 @@ async function runPreflightQc(bins, opts) {
       resolve({
         ...ebu,
         clippedSamples,
+        lrBalanceDb,
+        lrDiffRmsDb,
         stereoDiffDb,
         stereoCorr,
         silenceGaps,
@@ -1706,6 +2162,8 @@ async function runPreflightQc(bins, opts) {
         truePeakDbtp: audioStats?.truePeakDbtp ?? null,
         lra: audioStats?.lra ?? null,
         clippedSamples: audioStats?.clippedSamples ?? 0,
+        lrBalanceDb: audioStats?.lrBalanceDb ?? 0,
+        lrDiffRmsDb: audioStats?.lrDiffRmsDb ?? -120,
         stereoDiffDb: audioStats?.stereoDiffDb ?? 0,
         stereoCorr: audioStats?.stereoCorr ?? 1,
         silenceGaps: audioStats?.silenceGaps ?? [],
@@ -1799,6 +2257,12 @@ async function runPreflightQc(bins, opts) {
     if (audio.integratedLufs !== null && Math.abs(audio.integratedLufs - targetLufs) > lufsTol) {
       failures.push(`Audio loudness ${audio.integratedLufs} LUFS outside ${targetLufs} +/- ${lufsTol} LUFS`);
     }
+    if (opts.minLrDiffRmsDb !== undefined && Number.isFinite(Number(opts.minLrDiffRmsDb))) {
+      const minSideDb = Number(opts.minLrDiffRmsDb);
+      if (audio.lrDiffRmsDb < minSideDb) {
+        failures.push(`Audio L-R side-channel RMS ${audio.lrDiffRmsDb} dB below min ${minSideDb} dB`);
+      }
+    }
   }
   if (visual.maxWhiteClipPct > maxWhiteClipPctLimit) {
     failures.push(`White clipping ${visual.maxWhiteClipPct}% exceeds limit ${maxWhiteClipPctLimit}%`);
@@ -1807,14 +2271,48 @@ async function runPreflightQc(bins, opts) {
     failures.push(`Scene cut drift detected: maxAbsDriftFrames=${sync.maxAbsDriftFrames}`);
   }
 
+  const bytes = fs.statSync(abs).size;
+  const pass = failures.length === 0;
+  const telemetrySync =
+    opts.syncQaReportPath || opts.syncPostingKitPath
+      ? await syncTelemetryArtifacts(
+          abs,
+          {
+            bytes,
+            durationSec: video.durationSec,
+            nbFrames: video.nbFrames,
+            codec: video.codec,
+            profile: video.profile,
+            level: video.level,
+            pixFmt: video.pixFmt,
+            colorRange: video.colorRange,
+            colorSpace: video.colorSpace,
+            colorPrimaries: video.colorPrimaries,
+            colorTransfer: video.colorTransfer,
+            lufs: audio?.integratedLufs ?? null,
+            truePeakDbtp: audio?.truePeakDbtp ?? null,
+            lrBalanceDb: audio?.lrBalanceDb,
+            lrDiffRmsDb: audio?.lrDiffRmsDb,
+            pass,
+            failures,
+          },
+          {
+            syncQaReportPath: opts.syncQaReportPath,
+            syncPostingKitPath: opts.syncPostingKitPath,
+          }
+        )
+      : null;
+
   return {
     mediaPath: abs,
-    pass: failures.length === 0,
+    bytes,
+    pass,
     failures,
     video,
     audio,
     sync,
     visual,
+    ...(telemetrySync ? { telemetrySync } : {}),
     elapsedMs: Date.now() - t0,
     memoryRssMb: Math.round(process.memoryUsage().rss / (1024 * 1024)),
   };
@@ -1961,8 +2459,14 @@ const TOOLS = [
   },
   {
     name: 'vektor_probe_media',
-    description: 'Probe a local video/audio/image file with bundled ffprobe.',
-    inputSchema: { type: 'object', properties: { filePath: { type: 'string' } }, required: ['filePath'] },
+    description: 'Probe a local video/audio/image file with bundled ffprobe. Accepts mediaPath (preferred) or filePath.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        mediaPath: { type: 'string', description: 'Path to local video/audio/image file to probe.' },
+        filePath: { type: 'string', description: 'Backward-compatible alias for mediaPath.' },
+      },
+    },
   },
   {
     name: 'vektor_inspect_project',
@@ -2344,13 +2848,15 @@ const TOOLS = [
         profile: { type: 'string', enum: ['master', 'audit'], description: 'Default "master". "audit" renders directly at 720p@30fps (<15 MB).' },
         alsoExportAuditPath: { type: 'string', description: 'Optional path to also transcode a neutral 720x1280@30fps (-c:a copy, <15 MB) QC copy immediately after master render.' },
         drawSafeZones: { type: 'boolean', description: 'Default false. Burns TikTok/Shorts UI safe-zone guides onto the render for QA.' },
+        syncQaReportPath: { type: 'string', description: 'Optional path to qa_report.json to automatically sync final rendered MP4 telemetry (bytes, durationSec, nbFrames, LUFS, truePeakDbtp, color VUI).' },
+        syncPostingKitPath: { type: 'string', description: 'Optional path to POSTING_KIT.md to automatically sync final rendered MP4 file size, duration, loudness, and true peak.' },
       },
       required: ['projectPath'],
     },
   },
   {
     name: 'vektor_preflight_qc',
-    description: 'Zero-token deterministic broadcast, audio, sync, and visual QC gate (~3-6s, <150 MB streaming RAM). Checks High/BT.709 VUI, BS.1770-4 LUFS/4x True Peak/LRA/clipping/stereo/silence gaps/loop edge samples, optional timingsJsonPath scene cut drift & word overlaps, white clip %, blackout tail frames, and hook motion MAD.',
+    description: 'Zero-token deterministic broadcast, audio, sync, and visual QC gate (~3-6s, <150 MB streaming RAM). Checks High/BT.709 VUI, BS.1770-4 LUFS/4x True Peak/LRA/clipping/stereo (lrBalanceDb + L-R side-channel lrDiffRmsDb)/silence gaps/loop edge samples, optional timingsJsonPath scene cut drift & word overlaps (flat words[] or nested scenes[].words), white clip %, blackout tail frames, and hook motion MAD. Optionally syncs telemetry to qa_report.json and POSTING_KIT.md.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -2359,8 +2865,11 @@ const TOOLS = [
         targetLufs: { type: 'number', description: 'Target integrated loudness in LUFS (default -14.0).' },
         lufsTolerance: { type: 'number', description: 'Allowed LUFS tolerance (default 1.0).' },
         maxTruePeakDbtp: { type: 'number', description: 'Maximum allowed True Peak in dBTP (default -1.0).' },
+        minLrDiffRmsDb: { type: 'number', description: 'Optional minimum L-R side-channel RMS in dBFS to verify true stereo width (e.g. -40).' },
         whiteClipThreshold: { type: 'number', description: 'Luma threshold 0..255 for white clipping check (default 245).' },
         maxWhiteClipPct: { type: 'number', description: 'Fail threshold for white-clipped pixel % (default 15.0).' },
+        syncQaReportPath: { type: 'string', description: 'Optional path to qa_report.json to sync final QC telemetry.' },
+        syncPostingKitPath: { type: 'string', description: 'Optional path to POSTING_KIT.md to sync final QC telemetry.' },
       },
       required: ['mediaPath'],
     },
@@ -2381,6 +2890,39 @@ const TOOLS = [
         drawSafeZones: { type: 'boolean', description: 'Draw x=920 right-rail, y=1210 caption-line, and 1:1 safe-zone guides (default false).' },
       },
       required: ['mediaPath', 'outputPath'],
+    },
+  },
+  {
+    name: 'vektor_track_motion',
+    description: 'Lightweight offline 2D motion tracking (hand / face / box) tuned for Ryzen 3 5300U + 8 GB RAM (~2-3s, <150 MB RAM). Streams downscaled 480p/240p/288p frames through MediaPipe Tasks or OpenCV CSRT+LK, applies One-Euro smoothing + RDP keyframe decimation, maps source-frame coordinates to sequence canvas (including split-screen viewportMask/crop & clip speed), and bakes editable x/y (and optional scale) keyframes onto targetClipId with zero extra render cost.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        projectPath: { type: 'string' },
+        sourceClipId: { type: 'string', description: 'Underlying video clip ID to track.' },
+        targetClipId: { type: 'string', description: 'Overlay clip ID (image/video/text/graphic) that receives baked keyframes.' },
+        mode: { type: 'string', enum: ['hand', 'face', 'box'], description: 'Tracking engine: hand (MediaPipe Hands), face (BlazeFace), or box (OpenCV CSRT + LK fallback). Default: hand.' },
+        landmark: { type: 'string', enum: ['index_tip', 'palm', 'wrist', 'thumb_tip', 'nose', 'forehead', 'center'], description: 'Anchor landmark (defaults: index_tip for hand, nose for face, center for box).' },
+        handSide: { type: 'string', enum: ['auto', 'left', 'right'], description: 'Which hand to lock onto in hand mode (default auto).' },
+        initBox: {
+          description: 'Normalized {x,y,w,h} or [x,y,w,h] in source frame (0..1); required when mode="box".',
+          oneOf: [
+            { type: 'object', properties: { x: { type: 'number' }, y: { type: 'number' }, w: { type: 'number' }, h: { type: 'number' } }, required: ['x', 'y', 'w', 'h'] },
+            { type: 'array', items: { type: 'number' }, minItems: 4, maxItems: 4 },
+          ],
+        },
+        startSec: { type: 'number', description: 'Optional timeline start override (defaults to overlap start of sourceClipId and targetClipId).' },
+        durationSec: { type: 'number', description: 'Optional timeline duration override (defaults to overlap duration).' },
+        offset: { type: 'array', items: { type: 'number' }, minItems: 2, maxItems: 2, description: 'ClipTransform (-1..1) [dx, dy] offset (default [0, -0.15] for hand, [0, 0] otherwise).' },
+        trackScale: { type: 'boolean', description: 'Also bake proportional scale keyframes (default false).' },
+        sampleFps: { type: 'number', description: 'Tracking sample rate 5..30 fps (default 15).' },
+        maxHeight: { type: 'number', description: 'Maximum decode height in px 144..720 (default 480).' },
+        smoothing: { type: 'string', enum: ['low', 'medium', 'high'], description: 'One-Euro filter smoothing strength (default medium).' },
+        rdpEpsilon: { type: 'number', description: 'RDP simplification tolerance 0..0.05 (default 0.004).' },
+        clampToSafeZone: { type: 'boolean', description: 'Clamp baked path inside title/Shorts safe zone (default true).' },
+        reloadInApp: { type: 'boolean', description: 'Hot-reload updated .vektor in live vektor.exe (default true).' },
+      },
+      required: ['projectPath', 'sourceClipId', 'targetClipId'],
     },
   },
 ];
@@ -2408,8 +2950,13 @@ async function handleToolCall(name, args = {}) {
     case 'vektor_open_in_app':
       return openProjectInApp(args.projectPath, true);
 
-    case 'vektor_probe_media':
-      return probeMediaFile(args.filePath);
+    case 'vektor_probe_media': {
+      const targetPath = args.mediaPath || args.filePath || args.path;
+      if (!targetPath) {
+        throw new Error('Validation error: vektor_probe_media requires mediaPath (or filePath)');
+      }
+      return probeMediaFile(targetPath);
+    }
 
     case 'vektor_inspect_project': {
       const { abs, proj } = await readProject(args.projectPath);
@@ -3817,6 +4364,13 @@ async function handleToolCall(name, args = {}) {
       );
       const postMux = await probeRenderedOutput(bins, outPath);
       const masterSizeMb = postMux ? Math.round((postMux.bytes / (1024 * 1024)) * 100) / 100 : null;
+      const telemetrySync =
+        (args.syncQaReportPath || args.syncPostingKitPath) && postMux
+          ? await syncTelemetryArtifacts(outPath, postMux, {
+              syncQaReportPath: args.syncQaReportPath,
+              syncPostingKitPath: args.syncPostingKitPath,
+            })
+          : null;
 
       // Optional one-click neutral Audit QC copy (720x1280 @ 30fps, -c:a copy, <15 MB)
       let auditPath = null;
@@ -3881,6 +4435,7 @@ async function handleToolCall(name, args = {}) {
         masterSizeMb,
         auditPath,
         auditSizeMb,
+        ...(telemetrySync ? { telemetrySync } : {}),
         summary: stdout.trim(),
         stderr: stderr.trim() || undefined,
       };
@@ -3894,6 +4449,175 @@ async function handleToolCall(name, args = {}) {
     case 'vektor_contact_sheet': {
       const bins = getBinaries();
       return generateContactSheet(bins, args);
+    }
+
+    case 'vektor_track_motion': {
+      const bins = getBinaries();
+      if (!bins.ffmpeg) throw new Error('ffmpeg.exe not found. Run scripts/setup-ffmpeg.ps1 first.');
+      if (!bins.trackPython || !bins.trackScript) {
+        throw new Error('Motion tracking venv not installed. Run scripts/setup-tracking-tools.ps1 first.');
+      }
+
+      const { abs, proj } = await readProject(args.projectPath);
+      const clips = proj.clips || [];
+      const sourceClip = clips.find((c) => c.id === args.sourceClipId);
+      if (!sourceClip) throw new Error(`Source clip not found: ${args.sourceClipId}`);
+      const targetClip = clips.find((c) => c.id === args.targetClipId);
+      if (!targetClip) throw new Error(`Target clip not found: ${args.targetClipId}`);
+
+      const srcMedia = (proj.media || []).find((m) => m.id === sourceClip.mediaId);
+      if (!srcMedia || !srcMedia.path || !fs.existsSync(srcMedia.path)) {
+        throw new Error(`Source clip "${args.sourceClipId}" has no valid video media on disk.`);
+      }
+
+      const mode = args.mode || 'hand';
+      if (!['hand', 'face', 'box'].includes(mode)) {
+        throw new Error(`Validation error: invalid mode "${mode}" (must be hand, face, or box)`);
+      }
+
+      const srcEnd = (sourceClip.startSec || 0) + (sourceClip.durationSec || 0);
+      const tgtEnd = (targetClip.startSec || 0) + (targetClip.durationSec || 0);
+      const naturalStart = Math.max(sourceClip.startSec || 0, targetClip.startSec || 0);
+      const naturalEnd = Math.min(srcEnd, tgtEnd);
+
+      const overlapStartSec =
+        args.startSec !== undefined
+          ? clampNum(requireFiniteNumber(args.startSec, 'startSec'), sourceClip.startSec || 0, Math.max(sourceClip.startSec || 0, srcEnd - 0.05))
+          : naturalStart;
+      const requestedEnd =
+        args.durationSec !== undefined
+          ? overlapStartSec + Math.max(0.05, requireFiniteNumber(args.durationSec, 'durationSec'))
+          : naturalEnd;
+      const overlapEndSec = Math.min(srcEnd, requestedEnd);
+      const overlapDurationSec = overlapEndSec - overlapStartSec;
+      if (overlapDurationSec <= 0.04) {
+        throw new Error(
+          `No timeline overlap between sourceClip "${args.sourceClipId}" (${(sourceClip.startSec || 0).toFixed(2)}..${srcEnd.toFixed(2)}s) and targetClip "${args.targetClipId}" (${(targetClip.startSec || 0).toFixed(2)}..${tgtEnd.toFixed(2)}s).`
+        );
+      }
+
+      const speed = clampNum(Number(sourceClip.speed || 1), 0.25, 4.0);
+      const srcStartSec = Math.max(0, Number(sourceClip.sourceInSec || 0) + (overlapStartSec - (sourceClip.startSec || 0)) * speed);
+      const srcDurationSec = overlapDurationSec * speed;
+
+      const pyArgs = [
+        bins.trackScript,
+        '--ffmpeg', bins.ffmpeg,
+        '--media', srcMedia.path,
+        '--start-sec', srcStartSec.toFixed(4),
+        '--duration-sec', srcDurationSec.toFixed(4),
+        '--mode', mode,
+        '--hand-side', args.handSide || 'auto',
+        '--sample-fps', String(clampNum(Number(args.sampleFps ?? 15), 5, 30)),
+        '--max-height', String(Math.round(clampNum(Number(args.maxHeight ?? 480), 144, 720))),
+        '--smoothing', args.smoothing || 'medium',
+        '--rdp-epsilon', String(clampNum(Number(args.rdpEpsilon ?? 0.004), 0, 0.05)),
+      ];
+      if (args.landmark) pyArgs.push('--landmark', String(args.landmark));
+      if (args.trackScale) pyArgs.push('--track-scale');
+
+      if (mode === 'box') {
+        let boxVals = null;
+        if (Array.isArray(args.initBox) && args.initBox.length === 4) {
+          boxVals = args.initBox.map((n, idx) => requireFiniteNumber(n, `initBox[${idx}]`));
+        } else if (args.initBox && typeof args.initBox === 'object') {
+          boxVals = [
+            requireFiniteNumber(args.initBox.x, 'initBox.x'),
+            requireFiniteNumber(args.initBox.y, 'initBox.y'),
+            requireFiniteNumber(args.initBox.w, 'initBox.w'),
+            requireFiniteNumber(args.initBox.h, 'initBox.h'),
+          ];
+        }
+        if (!boxVals) throw new Error('Validation error: initBox ({x,y,w,h} or [x,y,w,h]) is required when mode="box"');
+        pyArgs.push('--init-box', boxVals.map((v) => v.toFixed(5)).join(','));
+      }
+
+      // Auto-focus ROI crop when source clip is cropped (e.g., 1440p split-screen facecam -> 3x sharper detection!)
+      const tr = sourceClip.transform || {};
+      const cl = clampNum(Number(tr.cropLeft || 0), 0, 0.94);
+      const cr = clampNum(Number(tr.cropRight || 0), 0, Math.max(0, 0.95 - cl));
+      const ct = clampNum(Number(tr.cropTop || 0), 0, 0.94);
+      const cb = clampNum(Number(tr.cropBottom || 0), 0, Math.max(0, 0.95 - ct));
+      if (cl + cr > 0.05 || ct + cb > 0.05) {
+        pyArgs.push('--roi-crop', `${cl.toFixed(5)},${ct.toFixed(5)},${Math.max(0.05, 1 - cl - cr).toFixed(5)},${Math.max(0.05, 1 - ct - cb).toFixed(5)}`);
+      }
+
+      const { stdout } = await execFileAsync(bins.trackPython, pyArgs, {
+        windowsHide: true,
+        timeout: 180_000,
+        maxBuffer: 16 * 1024 * 1024,
+      });
+
+      const lines = stdout.trim().split(/\r?\n/).filter(Boolean);
+      const jsonLine = [...lines].reverse().find((l) => l.trim().startsWith('{')) || stdout.trim();
+      const trackRes = JSON.parse(jsonLine);
+      if (!trackRes.ok) {
+        throw new Error(`Motion tracking failed: ${trackRes.error || 'unknown error'}`);
+      }
+
+      const defaultOffset = mode === 'hand' ? [0, -0.15] : [0, 0];
+      const offset = Array.isArray(args.offset) && args.offset.length === 2
+        ? [requireFiniteNumber(args.offset[0], 'offset[0]'), requireFiniteNumber(args.offset[1], 'offset[1]')]
+        : defaultOffset;
+      const clampToSafeZone = args.clampToSafeZone !== false;
+      const trackScale = Boolean(args.trackScale);
+      const warnings = [...(trackRes.warnings || [])];
+
+      const { keyframesX, keyframesY, keyframesScale } = mapTrackSamplesToClipKeyframes(
+        trackRes.samples || [],
+        {
+          sourceClip,
+          targetClip,
+          srcWidth: srcMedia.width || proj.width || 1920,
+          srcHeight: srcMedia.height || proj.height || 1080,
+          canvasWidth: proj.width || 1920,
+          canvasHeight: proj.height || 1080,
+          overlapStartSec,
+          offset,
+          trackScale,
+          clampToSafeZone,
+        }
+      );
+
+      if (keyframesX.length > 0) {
+        targetClip.keyframes = targetClip.keyframes || {};
+        targetClip.keyframes.x = keyframesX;
+        targetClip.keyframes.y = keyframesY;
+        targetClip.transform = targetClip.transform || defaultTransform();
+        targetClip.transform.x = keyframesX[0].value;
+        targetClip.transform.y = keyframesY[0].value;
+        if (trackScale && keyframesScale.length > 0) {
+          targetClip.keyframes.scale = keyframesScale;
+          targetClip.transform.scale = keyframesScale[0].value;
+        }
+        await writeProjectAtomic(abs, proj);
+      } else {
+        warnings.push('No keyframes baked because tracker returned 0 samples.');
+      }
+
+      const reloadRes = args.reloadInApp !== false && keyframesX.length > 0
+        ? await openProjectInApp(abs, false)
+        : null;
+
+      return {
+        ok: true,
+        mode: trackRes.mode,
+        landmark: trackRes.landmark,
+        sourceClipId: sourceClip.id,
+        targetClipId: targetClip.id,
+        overlapStartSec: round4(overlapStartSec),
+        overlapDurationSec: round4(overlapDurationSec),
+        framesProcessed: trackRes.framesProcessed,
+        keyframeCountX: keyframesX.length,
+        keyframeCountY: keyframesY.length,
+        keyframeCountScale: trackScale ? keyframesScale.length : 0,
+        coveragePct: trackRes.coveragePct,
+        elapsedMs: trackRes.elapsedMs,
+        peakRssMb: trackRes.peakRssMb,
+        lostTrackSpans: trackRes.lostTrackSpans || [],
+        warnings,
+        reloadRes,
+      };
     }
 
     default:

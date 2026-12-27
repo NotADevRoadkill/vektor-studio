@@ -21,11 +21,13 @@ use crate::project::store::{format_srt, load_project_file, parse_srt, save_proje
 use crate::system::fonts::{discover_system_fonts, SystemFontInfo};
 use crate::system::telemetry::spawn_telemetry_loop;
 use parking_lot::RwLock;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::process::Stdio;
 use std::sync::Arc;
 use tauri::{AppHandle, Emitter, Manager, State};
+use tokio::io::{AsyncBufReadExt, BufReader};
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -44,6 +46,172 @@ struct MediaAssetsReadyEvent {
     peaks_file: Option<String>,
     sprite_file: Option<String>,
     sprite_meta: Option<crate::ffmpeg::probe::SpriteMeta>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TrackingCapabilities {
+    pub available: bool,
+    pub python_path: Option<String>,
+    pub script_path: Option<String>,
+    pub has_hand_model: bool,
+    pub has_face_model: bool,
+    pub setup_hint: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TrackMotionRequest {
+    pub media_path: String,
+    pub start_sec: f64,
+    pub duration_sec: f64,
+    pub mode: String, // "hand" | "face" | "box"
+    #[serde(default)]
+    pub landmark: Option<String>,
+    #[serde(default)]
+    pub hand_side: Option<String>,
+    #[serde(default)]
+    pub init_box: Option<[f64; 4]>,
+    #[serde(default)]
+    pub roi_crop: Option<[f64; 4]>,
+    #[serde(default)]
+    pub sample_fps: Option<f64>,
+    #[serde(default)]
+    pub max_height: Option<u32>,
+    #[serde(default)]
+    pub smoothing: Option<String>,
+    #[serde(default)]
+    pub rdp_epsilon: Option<f64>,
+    #[serde(default)]
+    pub track_scale: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TrackMotionSample {
+    pub t: f64,
+    pub x: f64,
+    pub y: f64,
+    #[serde(default = "default_track_scale")]
+    pub scale: f64,
+    #[serde(default)]
+    pub confidence: f64,
+}
+
+fn default_track_scale() -> f64 {
+    1.0
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LostTrackSpan {
+    pub start_sec: f64,
+    pub end_sec: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TrackMotionResponse {
+    pub ok: bool,
+    #[serde(default)]
+    pub mode: String,
+    #[serde(default)]
+    pub landmark: String,
+    #[serde(default)]
+    pub frames_processed: u32,
+    #[serde(default)]
+    pub coverage_pct: f64,
+    #[serde(default)]
+    pub elapsed_ms: u64,
+    #[serde(default)]
+    pub peak_rss_mb: Option<f64>,
+    #[serde(default)]
+    pub lost_track_spans: Vec<LostTrackSpan>,
+    #[serde(default)]
+    pub samples: Vec<TrackMotionSample>,
+    #[serde(default)]
+    pub warnings: Vec<String>,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct TrackingProgressEvent {
+    progress: f32,
+}
+
+fn discover_tracking_tools(extra_resource_dir: Option<PathBuf>) -> TrackingCapabilities {
+    let mut roots: Vec<PathBuf> = Vec::new();
+    if let Some(res_dir) = extra_resource_dir {
+        roots.push(res_dir.join("tools"));
+        roots.push(res_dir);
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        roots.push(cwd.join("tools"));
+        if let Some(parent) = cwd.parent() {
+            roots.push(parent.join("tools"));
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        let mut cur = exe.parent();
+        for _ in 0..6 {
+            if let Some(dir) = cur {
+                roots.push(dir.join("tools"));
+                cur = dir.parent();
+            } else {
+                break;
+            }
+        }
+    }
+
+    let py_rel = if cfg!(windows) {
+        PathBuf::from(".venv-track").join("Scripts").join("python.exe")
+    } else {
+        PathBuf::from(".venv-track").join("bin").join("python")
+    };
+
+    let mut found_py: Option<PathBuf> = None;
+    let mut found_script: Option<PathBuf> = None;
+    let mut has_hand_model = false;
+    let mut has_face_model = false;
+
+    for dir in &roots {
+        if found_py.is_none() {
+            let candidate = dir.join(&py_rel);
+            if candidate.is_file() {
+                found_py = Some(candidate);
+            }
+        }
+        if found_script.is_none() {
+            let candidate = dir.join("track_motion.py");
+            if candidate.is_file() {
+                found_script = Some(candidate);
+            }
+        }
+        if !has_hand_model && dir.join("models").join("hand_landmarker.task").is_file() {
+            has_hand_model = true;
+        }
+        if !has_face_model && dir.join("models").join("blaze_face_short_range.tflite").is_file() {
+            has_face_model = true;
+        }
+    }
+
+    let available = found_py.is_some() && found_script.is_some();
+    let setup_hint = if available {
+        None
+    } else {
+        Some("Run scripts/setup-tracking-tools.ps1 to enable offline motion tracking.".to_string())
+    };
+
+    TrackingCapabilities {
+        available,
+        python_path: found_py.map(|p| p.to_string_lossy().to_string()),
+        script_path: found_script.map(|p| p.to_string_lossy().to_string()),
+        has_hand_model,
+        has_face_model,
+        setup_hint,
+    }
 }
 
 pub struct AppState {
@@ -474,6 +642,149 @@ async fn reveal_in_explorer(path: String) -> VektorResult<()> {
     Ok(())
 }
 
+#[tauri::command]
+fn check_tracking_available(app: AppHandle) -> TrackingCapabilities {
+    discover_tracking_tools(app.path().resource_dir().ok())
+}
+
+#[tauri::command]
+async fn track_clip_motion(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    args: TrackMotionRequest,
+) -> VektorResult<TrackMotionResponse> {
+    let caps = discover_tracking_tools(app.path().resource_dir().ok());
+    let (Some(python_path), Some(script_path)) = (caps.python_path, caps.script_path) else {
+        return Err(VektorError::Internal(
+            caps.setup_hint.unwrap_or_else(|| {
+                "Motion tracking environment missing. Run scripts/setup-tracking-tools.ps1.".into()
+            }),
+        ));
+    };
+
+    let bins = state
+        .ffmpeg
+        .as_ref()
+        .as_ref()
+        .ok_or_else(|| VektorError::FfmpegNotFound("Run scripts/setup-ffmpeg.ps1 first".into()))?
+        .clone();
+
+    if !PathBuf::from(&args.media_path).is_file() {
+        return Err(VektorError::MediaNotFound(args.media_path));
+    }
+
+    let mut cmd = crate::ffmpeg::locator::silent_tokio_command(&PathBuf::from(&python_path), true);
+    cmd.arg(&script_path)
+        .arg("--ffmpeg")
+        .arg(&bins.ffmpeg)
+        .arg("--media")
+        .arg(&args.media_path)
+        .arg("--start-sec")
+        .arg(format!("{:.4}", args.start_sec.max(0.0)))
+        .arg("--duration-sec")
+        .arg(format!("{:.4}", args.duration_sec.max(0.05)))
+        .arg("--mode")
+        .arg(&args.mode)
+        .arg("--sample-fps")
+        .arg(format!("{:.2}", args.sample_fps.unwrap_or(15.0).clamp(5.0, 30.0)))
+        .arg("--max-height")
+        .arg(format!("{}", args.max_height.unwrap_or(480).clamp(144, 720)))
+        .arg("--smoothing")
+        .arg(args.smoothing.as_deref().unwrap_or("medium"))
+        .arg("--rdp-epsilon")
+        .arg(format!("{:.5}", args.rdp_epsilon.unwrap_or(0.004).clamp(0.0, 0.05)))
+        .arg("--progress-stderr");
+
+    if let Some(ref lm) = args.landmark {
+        cmd.arg("--landmark").arg(lm);
+    }
+    if let Some(ref side) = args.hand_side {
+        cmd.arg("--hand-side").arg(side);
+    }
+    if let Some([x, y, w, h]) = args.init_box {
+        cmd.arg("--init-box")
+            .arg(format!("{x:.5},{y:.5},{w:.5},{h:.5}"));
+    }
+    if let Some([x, y, w, h]) = args.roi_crop {
+        cmd.arg("--roi-crop")
+            .arg(format!("{x:.5},{y:.5},{w:.5},{h:.5}"));
+    }
+    if args.track_scale.unwrap_or(false) {
+        cmd.arg("--track-scale");
+    }
+
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| VektorError::Internal(format!("Failed to launch motion tracker: {e}")))?;
+
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let app_prog = app.clone();
+
+    let stderr_task = tokio::spawn(async move {
+        let mut err_buf = String::new();
+        if let Some(err_stream) = stderr {
+            let mut lines = BufReader::new(err_stream).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                if let Some(rest) = line.strip_prefix("PROGRESS:") {
+                    if let Ok(pct) = rest.trim().parse::<f32>() {
+                        let _ = app_prog.emit(
+                            "tracking:progress",
+                            TrackingProgressEvent {
+                                progress: pct.clamp(0.0, 1.0),
+                            },
+                        );
+                    }
+                } else if err_buf.len() < 4096 {
+                    err_buf.push_str(&line);
+                    err_buf.push('\n');
+                }
+            }
+        }
+        err_buf
+    });
+
+    let stdout_task = tokio::spawn(async move {
+        let mut out_buf = String::new();
+        if let Some(mut out_stream) = stdout {
+            let _ = tokio::io::AsyncReadExt::read_to_string(&mut out_stream, &mut out_buf).await;
+        }
+        out_buf
+    });
+
+    let status = child
+        .wait()
+        .await
+        .map_err(|e| VektorError::Internal(format!("Motion tracker wait error: {e}")))?;
+    let out_str = stdout_task.await.unwrap_or_default();
+    let err_str = stderr_task.await.unwrap_or_default();
+
+    let json_line = out_str
+        .lines()
+        .rev()
+        .find(|l| l.trim().starts_with('{'))
+        .unwrap_or(out_str.trim());
+
+    let parsed: TrackMotionResponse = serde_json::from_str(json_line).map_err(|e| {
+        VektorError::Internal(format!(
+            "Motion tracker invalid output (exit {status}): {e}. {}",
+            err_str.trim()
+        ))
+    })?;
+
+    if !parsed.ok {
+        return Err(VektorError::Internal(
+            parsed
+                .error
+                .unwrap_or_else(|| format!("Motion tracking failed: {}", err_str.trim())),
+        ));
+    }
+
+    Ok(parsed)
+}
+
 fn extract_cli_project_arg() -> Option<String> {
     for arg in std::env::args().skip(1) {
         let trimmed = arg.trim().trim_matches('"');
@@ -659,6 +970,8 @@ pub fn run() {
             open_bgm_folder,
             open_external_url,
             reveal_in_explorer,
+            check_tracking_available,
+            track_clip_motion,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Vektor");

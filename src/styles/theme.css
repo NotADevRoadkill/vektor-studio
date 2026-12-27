@@ -1364,3 +1364,121 @@ button:disabled {
   z-index: 130;
   font-size: 11.5px;
 }
+
+/* Motion Tracking Inspector & Viewport Overlays */
+.motion-track-header {
+  width: 100%;
+  padding: 0;
+  background: transparent;
+  cursor: pointer;
+}
+.motion-track-header:hover {
+  color: var(--text-primary);
+}
+.motion-track-body {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+.motion-track-mode-slot {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  min-height: 55px;
+}
+.motion-track-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--text-primary);
+  cursor: pointer;
+}
+.motion-track-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 2px;
+}
+.motion-track-status {
+  height: 18px;
+  line-height: 18px;
+  font-size: 10px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.motion-track-status.ok {
+  color: var(--emerald);
+}
+.motion-track-status.warn {
+  color: var(--amber);
+}
+.motion-track-status.err {
+  color: #f87171;
+}
+.motion-track-status.empty {
+  visibility: hidden;
+}
+.motion-track-hint {
+  padding: 8px 9px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-2);
+  border: 1px solid var(--border-subtle);
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+.btn-secondary.active-cyan {
+  background: var(--cyan-soft);
+  color: var(--cyan);
+  border-color: rgba(34, 211, 238, 0.45);
+}
+.motion-trail-svg {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  z-index: 11;
+}
+.track-box-outline {
+  position: absolute;
+  border: 1.5px dashed var(--cyan);
+  background: rgba(34, 211, 238, 0.14);
+  border-radius: 4px;
+  pointer-events: none;
+  z-index: 16;
+  box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.45);
+}
+.track-picker-layer {
+  position: absolute;
+  inset: 0;
+  cursor: crosshair;
+  z-index: 20;
+  background: rgba(4, 6, 10, 0.16);
+}
+.track-picker-badge {
+  position: absolute;
+  top: 10px;
+  left: 50%;
+  transform: translateX(-50%);
+  padding: 3px 10px;
+  border-radius: 9999px;
+  background: rgba(14, 17, 24, 0.92);
+  border: 1px solid rgba(34, 211, 238, 0.55);
+  color: var(--cyan);
+  font-size: 10.5px;
+  font-weight: 600;
+  pointer-events: none;
+}
+@keyframes spin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+.spin {
+  animation: spin 0.9s linear infinite;
+}

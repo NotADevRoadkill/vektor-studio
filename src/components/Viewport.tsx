@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ChevronLeft,
   ChevronRight,
@@ -13,6 +13,7 @@ import {
   getTimelineDuration,
   useEditorStore,
 } from '../state/editorStore';
+import { getTargetBaseAnchor } from '../lib/motionTrackCoords';
 import { VideoDecoderPool } from '../engine/VideoDecoderPool';
 import {
   emitScopeSample,
@@ -61,6 +62,19 @@ export const Viewport: React.FC = () => {
     clipping: false,
   });
   const [ctxMenu, setCtxMenu] = useState<ContextMenuState | null>(null);
+  const [pickerDraft, setPickerDraft] = useState<{
+    startU: number;
+    startV: number;
+    curU: number;
+    curV: number;
+  } | null>(null);
+
+  const trackPickerActive = useEditorStore((s) => s.trackPickerActive);
+  const trackInitBox = useEditorStore((s) => s.trackInitBox);
+  const trackPreviewPath = useEditorStore((s) => s.trackPreviewPath);
+  const setTrackPickerActive = useEditorStore((s) => s.setTrackPickerActive);
+  const setTrackInitBox = useEditorStore((s) => s.setTrackInitBox);
+  const showToast = useEditorStore((s) => s.showToast);
 
   const currentTimeSec = useEditorStore((s) => s.currentTimeSec);
   const isPlaying = useEditorStore((s) => s.isPlaying);
@@ -121,8 +135,12 @@ export const Viewport: React.FC = () => {
     let lastIdleSig = '';
     let lastClipsRef: unknown = null;
     let lastTracksRef: unknown = null;
+    let lastMediaRef: unknown = null;
     let lastCaptionsRef: unknown = null;
     let lastCapStyleRef: unknown = null;
+    let cachedTrackMap = new Map<string, ReturnType<typeof useEditorStore.getState>['tracks'][number]>();
+    let cachedMediaMap = new Map<string, ReturnType<typeof useEditorStore.getState>['media'][number]>();
+    let cachedAnySolo = false;
 
     const IMPACT_SFX_RE = /vine[-_ ]?boom|bass[-_ ]?drop|record[-_ ]?(scratch|stop)|sub[-_ ]?thud|horror[-_ ]?sting|camera[-_ ]?shutter|dramatic[-_ ]?slap|bruh[-_ ]?horn/i;
 
@@ -150,9 +168,17 @@ export const Viewport: React.FC = () => {
       }
 
       const bootstrap = state.bootstrap;
-      const trackMap = new Map(state.tracks.map((tr) => [tr.id, tr]));
-      const mediaMap = new Map(state.media.map((m) => [m.id, m]));
-      const anySolo = state.tracks.some((tr) => tr.solo);
+      if (state.tracks !== lastTracksRef) {
+        cachedTrackMap = new Map(state.tracks.map((tr) => [tr.id, tr]));
+        cachedAnySolo = state.tracks.some((tr) => tr.solo);
+      }
+      if (state.media !== lastMediaRef) {
+        cachedMediaMap = new Map(state.media.map((m) => [m.id, m]));
+        lastMediaRef = state.media;
+      }
+      const trackMap = cachedTrackMap;
+      const mediaMap = cachedMediaMap;
+      const anySolo = cachedAnySolo;
 
       // Sort visual layers bottom-to-top
       const activeVisual = state.clips
@@ -677,22 +703,87 @@ export const Viewport: React.FC = () => {
     (selectedClip.kind === 'video' || selectedClip.kind === 'image' || selectedClip.kind === 'text');
 
   const gizmoLocalT = selectedClip ? Math.max(0, currentTimeSec - selectedClip.startSec) : 0;
-  const gizmoCenterX =
-    selectedClip?.kind === 'text'
-      ? (selectedClip.text?.x ?? 0.5) * 100
-      : selectedClip
-        ? (0.5 + evaluateKeyframedValue(selectedClip, 'x', gizmoLocalT) * 0.5) * 100
-        : 50;
-  const gizmoCenterY =
-    selectedClip?.kind === 'text'
-      ? (selectedClip.text?.y ?? 0.5) * 100
-      : selectedClip
-        ? (0.5 + evaluateKeyframedValue(selectedClip, 'y', gizmoLocalT) * 0.5) * 100
-        : 50;
+  const gizmoAnchor = selectedClip ? getTargetBaseAnchor(selectedClip) : { u: 0.5, v: 0.5 };
+  const gizmoCenterX = selectedClip
+    ? (gizmoAnchor.u + evaluateKeyframedValue(selectedClip, 'x', gizmoLocalT) * 0.5) * 100
+    : 50;
+  const gizmoCenterY = selectedClip
+    ? (gizmoAnchor.v + evaluateKeyframedValue(selectedClip, 'y', gizmoLocalT) * 0.5) * 100
+    : 50;
   const gizmoRot =
     selectedClip && selectedClip.kind !== 'text'
       ? evaluateKeyframedValue(selectedClip, 'rotation', gizmoLocalT)
       : 0;
+
+  // Lightweight memoized motion trail polyline (zero extra WebGL passes)
+  const motionTrail = useMemo(() => {
+    if (!selectedClip) return null;
+    if (trackPreviewPath && trackPreviewPath.length >= 2) {
+      return trackPreviewPath;
+    }
+    const kx = selectedClip.keyframes.x;
+    const ky = selectedClip.keyframes.y;
+    if ((!kx || kx.length < 2) && (!ky || ky.length < 2)) return null;
+    const times = new Set<number>();
+    for (const k of kx ?? []) times.add(k.timeOffsetSec);
+    for (const k of ky ?? []) times.add(k.timeOffsetSec);
+    const sortedT = Array.from(times).sort((a, b) => a - b);
+    const anchor = getTargetBaseAnchor(selectedClip);
+    return sortedT.map((ts) => ({
+      t: ts,
+      u: anchor.u + evaluateKeyframedValue(selectedClip, 'x', ts) * 0.5,
+      v: anchor.v + evaluateKeyframedValue(selectedClip, 'y', ts) * 0.5,
+    }));
+  }, [selectedClip, trackPreviewPath]);
+
+  const trailVisible =
+    Boolean(motionTrail && motionTrail.length >= 2) &&
+    Boolean(
+      selectedClip &&
+        currentTimeSec >= selectedClip.startSec &&
+        currentTimeSec <= selectedClip.startSec + selectedClip.durationSec
+    );
+
+  const handlePickerPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    const rect = e.currentTarget.getBoundingClientRect();
+    const u = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
+    const v = Math.max(0, Math.min(1, (e.clientY - rect.top) / Math.max(1, rect.height)));
+    setPickerDraft({ startU: u, startV: v, curU: u, curV: v });
+    e.currentTarget.setPointerCapture(e.pointerId);
+  };
+
+  const handlePickerPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!pickerDraft) return;
+    const rect = e.currentTarget.getBoundingClientRect();
+    const u = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
+    const v = Math.max(0, Math.min(1, (e.clientY - rect.top) / Math.max(1, rect.height)));
+    setPickerDraft((prev) => (prev ? { ...prev, curU: u, curV: v } : null));
+  };
+
+  const handlePickerPointerUp = () => {
+    if (!pickerDraft) return;
+    const x = Math.min(pickerDraft.startU, pickerDraft.curU);
+    const y = Math.min(pickerDraft.startV, pickerDraft.curV);
+    const w = Math.abs(pickerDraft.curU - pickerDraft.startU);
+    const h = Math.abs(pickerDraft.curV - pickerDraft.startV);
+    setPickerDraft(null);
+    if (w < 0.02 || h < 0.02) {
+      showToast('Drag a larger box to pick tracking region');
+      return;
+    }
+    setTrackInitBox({ x, y, w, h });
+    setTrackPickerActive(false);
+    showToast(`Region picked (${Math.round(w * 100)}×${Math.round(h * 100)}%)`);
+  };
+
+  const activeBoxRect = pickerDraft
+    ? {
+        x: Math.min(pickerDraft.startU, pickerDraft.curU),
+        y: Math.min(pickerDraft.startV, pickerDraft.curV),
+        w: Math.abs(pickerDraft.curU - pickerDraft.startU),
+        h: Math.abs(pickerDraft.curV - pickerDraft.startV),
+      }
+    : trackInitBox;
 
   const startCalloutDrag = (
     e: React.PointerEvent<HTMLDivElement>,
@@ -905,8 +996,60 @@ export const Viewport: React.FC = () => {
               );
             })()}
 
+            {/* Lightweight Dotted Motion Track Path + Current Anchor Reticle (0 WebGL overhead) */}
+            {trailVisible && motionTrail && (
+              <svg
+                className="motion-trail-svg"
+                viewBox="0 0 100 100"
+                preserveAspectRatio="none"
+              >
+                <polyline
+                  points={motionTrail.map((p) => `${(p.u * 100).toFixed(2)},${(p.v * 100).toFixed(2)}`).join(' ')}
+                  fill="none"
+                  stroke="rgba(34, 211, 238, 0.7)"
+                  strokeWidth="0.45"
+                  strokeDasharray="1.2 1.2"
+                  vectorEffect="non-scaling-stroke"
+                />
+                <circle
+                  cx={gizmoCenterX}
+                  cy={gizmoCenterY}
+                  r="1.15"
+                  fill="rgba(255, 84, 54, 0.9)"
+                  stroke="#ffffff"
+                  strokeWidth="0.35"
+                  vectorEffect="non-scaling-stroke"
+                />
+              </svg>
+            )}
+
+            {/* Picked / Active Box-Track Region Outline */}
+            {activeBoxRect && (
+              <div
+                className="track-box-outline"
+                style={{
+                  left: `${activeBoxRect.x * 100}%`,
+                  top: `${activeBoxRect.y * 100}%`,
+                  width: `${activeBoxRect.w * 100}%`,
+                  height: `${activeBoxRect.h * 100}%`,
+                }}
+              />
+            )}
+
+            {/* Interactive Click-Drag Region Picker Overlay (Box Tracking Mode) */}
+            {trackPickerActive && (
+              <div
+                className="track-picker-layer"
+                onPointerDown={handlePickerPointerDown}
+                onPointerMove={handlePickerPointerMove}
+                onPointerUp={handlePickerPointerUp}
+              >
+                <span className="track-picker-badge">Drag box around target</span>
+              </div>
+            )}
+
             {/* Lightweight On-Screen Transform Gizmo (Scale + Rotate handles, zero extra WebGL pass) */}
-            {gizmoVisible && selectedClip && (
+            {gizmoVisible && selectedClip && !trackPickerActive && (
               <div
                 className="viewport-gizmo"
                 style={{

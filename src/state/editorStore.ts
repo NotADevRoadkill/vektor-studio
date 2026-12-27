@@ -24,6 +24,7 @@ import {
   type ExportProgressEvent,
   type GraphicConfig,
   type GraphicTemplateKind,
+  type Keyframe,
   type KeyframableProperty,
   type MaskConfig,
   type MediaAsset,
@@ -102,6 +103,13 @@ export interface EditorState {
   showShortcutsModal: boolean;
   exportProgress: ExportProgressEvent | null;
   toastMessage: string | null;
+
+  // Interactive Motion Tracking UI state
+  trackPickerActive: boolean;
+  trackInitBox: { x: number; y: number; w: number; h: number } | null;
+  trackPreviewPath: Array<{ t: number; u: number; v: number }> | null;
+  trackingBusy: boolean;
+  trackingStatus: string | null;
 
   // Undo/Redo & Clipboard
   past: TimelineSnapshot[];
@@ -186,6 +194,17 @@ export interface EditorState {
     tr: ClipTransition | null
   ) => void;
   toggleKeyframe: (clipId: string, prop: KeyframableProperty, easing?: EasingKind) => void;
+  setTrackPickerActive: (active: boolean) => void;
+  setTrackInitBox: (box: { x: number; y: number; w: number; h: number } | null) => void;
+  setTrackPreviewPath: (path: Array<{ t: number; u: number; v: number }> | null) => void;
+  setTrackingBusy: (busy: boolean, status?: string | null) => void;
+  applyMotionTrackKeyframes: (
+    targetClipId: string,
+    keyframesX: Keyframe[],
+    keyframesY: Keyframe[],
+    keyframesScale?: Keyframe[]
+  ) => void;
+  clearMotionTrackKeyframes: (targetClipId: string) => void;
 
   // Track controls
   updateTrack: (trackId: string, patch: Partial<Track>) => void;
@@ -264,6 +283,8 @@ export function applyMagneticV1(clips: TimelineClip[]): TimelineClip[] {
 
 /**
  * Evaluates a keyframed transform property at a time offset relative to clip start.
+ * Hyper-optimized zero-allocation O(log N) binary search for sorted keyframe arrays
+ * (eliminates per-frame array cloning/sorting at 60 FPS on motion-tracked clips).
  */
 export function evaluateKeyframedValue(
   clip: TimelineClip,
@@ -273,32 +294,51 @@ export function evaluateKeyframedValue(
   const kfs = clip.keyframes[prop];
   const baseVal = clip.transform[prop];
   if (!kfs || kfs.length === 0) return baseVal;
+  const len = kfs.length;
+  if (len === 1) return kfs[0].value;
 
-  const sorted = [...kfs].sort((a, b) => a.timeOffsetSec - b.timeOffsetSec);
-  if (localTimeSec <= sorted[0].timeOffsetSec) return sorted[0].value;
-  if (localTimeSec >= sorted[sorted.length - 1].timeOffsetSec) {
-    return sorted[sorted.length - 1].value;
-  }
-
-  for (let i = 0; i < sorted.length - 1; i++) {
-    const a = sorted[i];
-    const b = sorted[i + 1];
-    if (localTimeSec >= a.timeOffsetSec && localTimeSec <= b.timeOffsetSec) {
-      const span = Math.max(1e-5, b.timeOffsetSec - a.timeOffsetSec);
-      let t = (localTimeSec - a.timeOffsetSec) / span;
-      if (b.easing === 'easeInOut') {
-        t = t < 0.5 ? 2 * t * t : 1 - Math.pow(-2 * t + 2, 2) / 2;
-      } else if (b.easing === 'easeOut') {
-        t = 1 - Math.pow(1 - t, 3);
-      } else if (b.easing === 'easeOutBack') {
-        const c1 = 1.70158;
-        const c3 = c1 + 1;
-        t = 1 + c3 * Math.pow(t - 1, 3) + c1 * Math.pow(t - 1, 2);
-      }
-      return a.value + (b.value - a.value) * t;
+  // Verify ascending order without allocating; only copy+sort if unsorted
+  let isSorted = true;
+  for (let i = 1; i < len; i++) {
+    if (kfs[i].timeOffsetSec < kfs[i - 1].timeOffsetSec) {
+      isSorted = false;
+      break;
     }
   }
-  return baseVal;
+  const arr = isSorted ? kfs : [...kfs].sort((a, b) => a.timeOffsetSec - b.timeOffsetSec);
+
+  if (localTimeSec <= arr[0].timeOffsetSec) return arr[0].value;
+  if (localTimeSec >= arr[len - 1].timeOffsetSec) return arr[len - 1].value;
+
+  // O(log N) binary search for interval [arr[lo], arr[lo + 1]]
+  let lo = 0;
+  let hi = len - 2;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    if (localTimeSec < arr[mid].timeOffsetSec) {
+      hi = mid - 1;
+    } else if (localTimeSec > arr[mid + 1].timeOffsetSec) {
+      lo = mid + 1;
+    } else {
+      lo = mid;
+      break;
+    }
+  }
+
+  const a = arr[lo];
+  const b = arr[lo + 1];
+  const span = Math.max(1e-5, b.timeOffsetSec - a.timeOffsetSec);
+  let t = (localTimeSec - a.timeOffsetSec) / span;
+  if (b.easing === 'easeInOut') {
+    t = t < 0.5 ? 2 * t * t : 1 - Math.pow(-2 * t + 2, 2) / 2;
+  } else if (b.easing === 'easeOut') {
+    t = 1 - Math.pow(1 - t, 3);
+  } else if (b.easing === 'easeOutBack') {
+    const c1 = 1.70158;
+    const c3 = c1 + 1;
+    t = 1 + c3 * Math.pow(t - 1, 3) + c1 * Math.pow(t - 1, 2);
+  }
+  return a.value + (b.value - a.value) * t;
 }
 
 export function getTimelineDuration(clips: TimelineClip[], captions: CaptionCue[]): number {
@@ -371,6 +411,12 @@ export const useEditorStore = create<EditorState>((set, get) => ({
   showShortcutsModal: false,
   exportProgress: null,
   toastMessage: null,
+
+  trackPickerActive: false,
+  trackInitBox: null,
+  trackPreviewPath: null,
+  trackingBusy: false,
+  trackingStatus: null,
 
   past: [],
   future: [],
@@ -510,7 +556,12 @@ export const useEditorStore = create<EditorState>((set, get) => ({
   selectClip: (clipId, additive = false) =>
     set((s) => {
       if (!clipId) {
-        return { selectedClipId: null, selectedClipIds: [] };
+        return {
+          selectedClipId: null,
+          selectedClipIds: [],
+          trackPickerActive: false,
+          trackPreviewPath: null,
+        };
       }
       const clip = s.clips.find((c) => c.id === clipId);
       let tab = s.activeInspectorTab;
@@ -527,9 +578,17 @@ export const useEditorStore = create<EditorState>((set, get) => ({
           selectedClipIds: nextIds,
           selectedClipId: nextIds[nextIds.length - 1] ?? null,
           activeInspectorTab: tab,
+          trackPickerActive: false,
         };
       }
-      return { selectedClipId: clipId, selectedClipIds: [clipId], activeInspectorTab: tab };
+      const switched = s.selectedClipId !== clipId;
+      return {
+        selectedClipId: clipId,
+        selectedClipIds: [clipId],
+        activeInspectorTab: tab,
+        trackPickerActive: switched ? false : s.trackPickerActive,
+        trackPreviewPath: switched ? null : s.trackPreviewPath,
+      };
     }),
   selectClips: (clipIds) =>
     set((s) => {
@@ -1321,6 +1380,73 @@ export const useEditorStore = create<EditorState>((set, get) => ({
             ? { ...c, keyframes: { ...c.keyframes, [prop]: nextList } }
             : c
         ),
+      };
+    }),
+
+  setTrackPickerActive: (active) => set({ trackPickerActive: active }),
+  setTrackInitBox: (box) => set({ trackInitBox: box }),
+  setTrackPreviewPath: (path) => set({ trackPreviewPath: path }),
+  setTrackingBusy: (busy, status) =>
+    set((s) => ({
+      trackingBusy: busy,
+      trackingStatus: status !== undefined ? status : s.trackingStatus,
+    })),
+
+  applyMotionTrackKeyframes: (targetClipId, keyframesX, keyframesY, keyframesScale) =>
+    set((s) => {
+      const target = s.clips.find((c) => c.id === targetClipId);
+      if (!target) return s;
+      const sortedX = [...keyframesX].sort((a, b) => a.timeOffsetSec - b.timeOffsetSec);
+      const sortedY = [...keyframesY].sort((a, b) => a.timeOffsetSec - b.timeOffsetSec);
+      const sortedS =
+        keyframesScale && keyframesScale.length > 0
+          ? [...keyframesScale].sort((a, b) => a.timeOffsetSec - b.timeOffsetSec)
+          : undefined;
+      return {
+        past: [...s.past.slice(-(MAX_HISTORY - 1)), snapshotOf(s)],
+        future: [],
+        revision: s.revision + 1,
+        trackPickerActive: false,
+        clips: s.clips.map((c) => {
+          if (c.id !== targetClipId) return c;
+          const nextKfs = {
+            ...c.keyframes,
+            x: sortedX,
+            y: sortedY,
+          };
+          if (sortedS) {
+            nextKfs.scale = sortedS;
+          }
+          return {
+            ...c,
+            transform: {
+              ...c.transform,
+              x: sortedX[0]?.value ?? c.transform.x,
+              y: sortedY[0]?.value ?? c.transform.y,
+              scale: sortedS?.[0]?.value ?? c.transform.scale,
+            },
+            keyframes: nextKfs,
+          };
+        }),
+      };
+    }),
+
+  clearMotionTrackKeyframes: (targetClipId) =>
+    set((s) => {
+      const target = s.clips.find((c) => c.id === targetClipId);
+      if (!target) return s;
+      return {
+        past: [...s.past.slice(-(MAX_HISTORY - 1)), snapshotOf(s)],
+        future: [],
+        revision: s.revision + 1,
+        trackPreviewPath: null,
+        clips: s.clips.map((c) => {
+          if (c.id !== targetClipId) return c;
+          const nextKfs = { ...c.keyframes };
+          delete nextKfs.x;
+          delete nextKfs.y;
+          return { ...c, keyframes: nextKfs };
+        }),
       };
     }),
 

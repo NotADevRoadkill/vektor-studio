@@ -30,6 +30,62 @@ export interface MediaAssetsReadyEvent {
   spriteMeta: SpriteMeta | null;
 }
 
+export interface TrackingCapabilities {
+  available: boolean;
+  pythonPath: string | null;
+  scriptPath: string | null;
+  hasHandModel: boolean;
+  hasFaceModel: boolean;
+  setupHint: string | null;
+}
+
+export interface TrackMotionRequest {
+  mediaPath: string;
+  startSec: number;
+  durationSec: number;
+  mode: 'hand' | 'face' | 'box';
+  landmark?: 'index_tip' | 'palm' | 'wrist' | 'thumb_tip' | 'nose' | 'forehead' | 'center';
+  handSide?: 'auto' | 'left' | 'right';
+  initBox?: [number, number, number, number];
+  roiCrop?: [number, number, number, number];
+  sampleFps?: number;
+  maxHeight?: number;
+  smoothing?: 'low' | 'medium' | 'high';
+  rdpEpsilon?: number;
+  trackScale?: boolean;
+}
+
+export interface TrackMotionSample {
+  t: number;
+  x: number;
+  y: number;
+  scale: number;
+  confidence: number;
+}
+
+export interface LostTrackSpan {
+  startSec: number;
+  endSec: number;
+}
+
+export interface TrackMotionResponse {
+  ok: boolean;
+  mode: string;
+  landmark: string;
+  framesProcessed: number;
+  coveragePct: number;
+  elapsedMs: number;
+  peakRssMb: number | null;
+  lostTrackSpans: LostTrackSpan[];
+  samples: TrackMotionSample[];
+  warnings: string[];
+  error?: string | null;
+}
+
+export interface TrackingProgressEvent {
+  progress: number;
+}
+
 export function isTauriRuntime(): boolean {
   return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
 }
@@ -219,6 +275,31 @@ export async function openExternalUrl(url: string): Promise<void> {
 
 export async function revealInExplorer(path: string): Promise<void> {
   return invoke<void>('reveal_in_explorer', { path });
+}
+
+export async function checkTrackingAvailable(): Promise<TrackingCapabilities> {
+  if (!isTauriRuntime()) {
+    return {
+      available: false,
+      pythonPath: null,
+      scriptPath: null,
+      hasHandModel: false,
+      hasFaceModel: false,
+      setupHint: 'Motion tracking requires the Vektor desktop app.',
+    };
+  }
+  return invoke<TrackingCapabilities>('check_tracking_available');
+}
+
+export async function trackClipMotion(args: TrackMotionRequest): Promise<TrackMotionResponse> {
+  return invoke<TrackMotionResponse>('track_clip_motion', { args });
+}
+
+export async function subscribeTrackingProgress(
+  onProgress: (ev: TrackingProgressEvent) => void
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) return () => {};
+  return listen<TrackingProgressEvent>('tracking:progress', (ev) => onProgress(ev.payload));
 }
 
 export async function subscribeBackendEvents(handlers: {

@@ -949,27 +949,37 @@ export class WebGLCompositor {
       return { alpha, dx, dy, scale, extraTracking, revealRatio, animating };
     };
 
-    // Dirty-check signature: quantizes active animations to 60Hz while caching static frames 100%
+    // Dirty-check signature: quantizes active animations & motion-tracked keyframes cleanly while caching static frames 100%
     const sig = JSON.stringify({
       g: activeGraphics.map(({ clip, localTimeSec }) => {
         const popAnim = clip.graphic?.template === 'pill-badge' && clip.graphic.pill?.popInAnim !== false;
         const popActive = popAnim && localTimeSec < 0.32;
+        const kx = Math.round(evaluateKeyframedValue(clip, 'x', localTimeSec) * 2000);
+        const ky = Math.round(evaluateKeyframedValue(clip, 'y', localTimeSec) * 2000);
+        const ks = Math.round(evaluateKeyframedValue(clip, 'scale', localTimeSec) * 1000);
+        const ko = Math.round(evaluateKeyframedValue(clip, 'opacity', localTimeSec) * 100);
         return [
           clip.id,
           clip.graphic,
-          clip.transform.x,
-          clip.transform.y,
-          clip.transform.scale,
-          clip.transform.opacity,
+          kx,
+          ky,
+          ks,
+          ko,
           popActive ? Math.round(localTimeSec * 60) : -1,
         ];
       }),
       t: activeTextClips.map(({ clip, localTimeSec }) => {
         if (!clip.text) return [clip.id];
         const m = computeTextMotion(clip, localTimeSec);
+        const kx = Math.round(evaluateKeyframedValue(clip, 'x', localTimeSec) * 2000);
+        const ky = Math.round(evaluateKeyframedValue(clip, 'y', localTimeSec) * 2000);
+        const ks = Math.round(evaluateKeyframedValue(clip, 'scale', localTimeSec) * 1000);
         return [
           clip.id,
           clip.text,
+          kx,
+          ky,
+          ks,
           m.animating ? Math.round(localTimeSec * 60) : -1,
           Math.round(m.alpha * 100),
         ];
@@ -1213,8 +1223,10 @@ export class WebGLCompositor {
           const spaceW = spaceW0 > 0 ? ctx.measureText(' ').width : 8;
           const pillW = Math.min(ow * 0.90, sum + 84 * scaleK);
           const pillH = fs * 1.18 + 38 * scaleK;
-          const cx = (p.xPosition ?? 0.5) * ow + clip.transform.x * (ow * 0.5);
-          const cy = (p.yPosition ?? 0.3833) * oh + clip.transform.y * (oh * 0.5);
+          const kx = evaluateKeyframedValue(clip, 'x', localTimeSec);
+          const ky = evaluateKeyframedValue(clip, 'y', localTimeSec);
+          const cx = (p.xPosition ?? 0.5) * ow + kx * (ow * 0.5);
+          const cy = (p.yPosition ?? 0.3833) * oh + ky * (oh * 0.5);
 
           let popScale = evaluateKeyframedValue(clip, 'scale', localTimeSec);
           if (p.popInAnim !== false && !(clip.keyframes.scale && clip.keyframes.scale.length >= 2)) {
@@ -1295,12 +1307,16 @@ export class WebGLCompositor {
 
         const lines = displayContent.split('\n');
         const lineH = st.fontSize * 1.24;
-        const px = st.x * ow + m.dx;
-        const py = st.y * oh + m.dy;
+        const kx = evaluateKeyframedValue(clip, 'x', localTimeSec);
+        const ky = evaluateKeyframedValue(clip, 'y', localTimeSec);
+        const kScale = evaluateKeyframedValue(clip, 'scale', localTimeSec);
+        const px = st.x * ow + kx * (ow * 0.5) + m.dx;
+        const py = st.y * oh + ky * (oh * 0.5) + m.dy;
 
         ctx.translate(px, py);
-        if (Math.abs(m.scale - 1) > 0.002) {
-          ctx.scale(m.scale, m.scale);
+        const totalScale = m.scale * kScale;
+        if (Math.abs(totalScale - 1) > 0.002) {
+          ctx.scale(totalScale, totalScale);
         }
 
         if (st.bgOpacity > 0.02) {
