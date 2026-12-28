@@ -1,7 +1,7 @@
 [package]
 name = "vektor"
-version = "0.1.0"
-description = "Vektor — Hyperoptimized 4K Video Editor for Ryzen 3 5300U + 8 GB RAM"
+version = "0.6.0"
+description = "Vektor v0.6.0 — Hyperoptimized 4K & 3D Video Editor for Ryzen 3 5300U + 8 GB RAM"
 authors = ["Vektor Studio"]
 license = "MIT"
 edition = "2021"
@@ -33,6 +33,12 @@ futures-util = "0.3"
 winreg = "0.56"
 png = "0.18"
 ab_glyph = "0.2"
+wgpu = "25"
+pollster = "0.4"
+glam = { version = "0.29", features = ["bytemuck"] }
+bytemuck = { version = "1", features = ["derive"] }
+gltf = { version = "1.4", features = ["names", "utils"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
 
 [profile.release]
 opt-level = 3

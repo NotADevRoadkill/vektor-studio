@@ -1,9 +1,18 @@
-export type MediaType = 'video' | 'audio' | 'image';
+export type MediaType = 'video' | 'audio' | 'image' | 'model3d';
 export type ProxyStatus = 'none' | 'queued' | 'generating' | 'ready' | 'error';
 export type ProxyMode = 'auto' | 'proxy' | 'original';
 export type PreviewScale = 'auto' | 'full' | 'half' | 'quarter';
 export type TrackKind = 'video' | 'audio' | 'text' | 'fx';
-export type ClipKind = 'video' | 'audio' | 'image' | 'text' | 'adjustment' | 'graphic' | 'effect';
+export type ClipKind =
+  | 'video'
+  | 'audio'
+  | 'image'
+  | 'text'
+  | 'adjustment'
+  | 'graphic'
+  | 'effect'
+  | 'model3d'
+  | 'compound';
 export type EffectPresetKind = 'impact-burst' | 'punch-zoom' | 'rgb-glitch' | 'vhs-scanline' | 'hard-blackout';
 export type AudioMasterMode = 'passthrough' | 'encode' | 'loudnorm';
 
@@ -22,10 +31,69 @@ export interface ClipEffect extends EffectConfig {
   durationSec: number;
 }
 export type BlendMode = 'normal' | 'multiply' | 'screen' | 'overlay' | 'add';
-export type MaskShape = 'none' | 'rect' | 'ellipse';
-export type EasingKind = 'linear' | 'easeInOut' | 'easeOut' | 'easeOutBack';
+export type MaskShape = 'none' | 'rect' | 'ellipse' | 'polygon';
+export type EasingKind = 'linear' | 'easeInOut' | 'easeOut' | 'easeOutBack' | 'bezier';
 export type ShakeMode = 'smooth' | 'impact-burst';
 export type GraphicTemplateKind = 'pill-badge' | 'freeze-callout' | 'seam-divider' | 'lower-third-pill';
+export type LightPreset3D = 'studio' | 'dramatic' | 'neon' | 'flat';
+export type AudioReactiveTarget = 'scale' | 'shake' | 'z' | 'rotY' | 'exposure';
+
+export interface Model3DConfig {
+  animationName?: string | null;
+  animationSpeed?: number; // default 1.0
+  animationLoop?: boolean; // default true
+  lightPreset?: LightPreset3D;
+  ambientIntensity?: number; // 0..2, default 0.65
+  keyLightIntensity?: number; // 0..3, default 1.4
+  keyLightAzimuthDeg?: number; // -180..180, default 35
+  keyLightElevationDeg?: number; // -90..90, default 45
+  autoSpinYDegPerSec?: number; // turntable degrees/sec
+  exposure?: number; // default 1.0
+}
+
+export interface SpeedRampPoint {
+  id: string;
+  timeOffsetSec: number; // output timeline offset relative to clip start
+  speed: number; // 0.1..8.0x
+  easing?: EasingKind;
+}
+
+export interface AudioReactiveBinding {
+  id: string;
+  enabled: boolean;
+  sourceTrackId: string; // 'master' or track id
+  target: AudioReactiveTarget;
+  sensitivity: number; // 0..2
+  smoothing: number; // 0..0.95
+  threshold?: number; // 0..1
+}
+
+export interface MaskPoint {
+  x: number; // 0..1 normalized
+  y: number; // 0..1 normalized
+  cx1?: number; // optional cubic Bezier handle in
+  cy1?: number;
+  cx2?: number; // optional cubic Bezier handle out
+  cy2?: number;
+}
+
+export interface MaskTrackOffset {
+  timeOffsetSec: number;
+  dx: number;
+  dy: number;
+}
+
+export interface MotionPreset {
+  id: string;
+  name: string;
+  category: string;
+  createdAt: string;
+  transform?: Partial<ClipTransform>;
+  color?: Partial<ColorGrade>;
+  keyframes?: Partial<Record<KeyframableProperty, Keyframe[]>>;
+  effects?: ClipEffect[];
+  model3d?: Model3DConfig | null;
+}
 
 export interface KenBurnsConfig {
   enabled?: boolean;
@@ -186,6 +254,8 @@ export interface MaskConfig {
   feather: number; // 0..0.35
   radius: number; // 0.1..0.5
   invert: boolean;
+  points?: MaskPoint[]; // polygon / Bezier vertices (0..1)
+  trackOffsets?: MaskTrackOffset[]; // optional motion-tracked mask offset path
 }
 
 export interface AudioFxConfig {
@@ -258,6 +328,8 @@ export interface MediaAsset {
   peaksFile: string | null;
   spriteFile: string | null;
   spriteMeta: SpriteMeta | null;
+  modelAnimations?: string[];
+  modelMeshCount?: number;
 }
 
 export interface Keyframe {
@@ -265,15 +337,32 @@ export interface Keyframe {
   timeOffsetSec: number; // relative to clip start
   value: number;
   easing: EasingKind;
+  bezier?: [number, number, number, number]; // [x1, y1, x2, y2] for easing === 'bezier'
 }
 
-export type KeyframableProperty = 'x' | 'y' | 'scale' | 'rotation' | 'opacity';
+export type KeyframableProperty =
+  | 'x'
+  | 'y'
+  | 'z'
+  | 'scale'
+  | 'rotation'
+  | 'rotX'
+  | 'rotY'
+  | 'opacity'
+  | 'volume'
+  | 'pan';
 
 export interface ClipTransform {
   x: number; // -1..1 normalized
   y: number; // -1..1 normalized
+  z?: number; // -2..2 depth offset (0 = screen plane)
   scale: number; // 1 = fit
-  rotation: number; // degrees
+  rotation: number; // degrees (Z roll)
+  rotX?: number; // degrees (X pitch)
+  rotY?: number; // degrees (Y yaw)
+  perspectiveFov?: number; // vertical FOV degrees (20..90, default 45)
+  backfaceCull?: boolean; // hide backside on >90 deg flips
+  motionBlur?: number; // 0..1 directional shutter-angle motion blur
   opacity: number; // 0..1
   blendMode: BlendMode;
   shake?: number; // 0..1 comedic camera shake intensity
@@ -357,6 +446,12 @@ export interface TimelineClip {
   graphic?: GraphicConfig | null;
   effect?: EffectConfig | null;
   effects?: ClipEffect[];
+  model3d?: Model3DConfig | null;
+  speedRamp?: SpeedRampPoint[];
+  audioReactive?: AudioReactiveBinding[];
+  subjectMattePath?: string | null;
+  compoundClips?: TimelineClip[];
+  compoundTracks?: Track[];
 }
 
 export interface Track {
@@ -371,6 +466,9 @@ export interface Track {
   volume: number; // 0..2
   pan: number; // -1..1
   autoSilenceDrop?: boolean;
+  duckDepthDb?: number; // default -12
+  duckAttackSec?: number; // default 0.08
+  duckReleaseSec?: number; // default 0.35
 }
 
 export interface TimelineMarker {
@@ -550,8 +648,14 @@ export function defaultTransform(): ClipTransform {
   return {
     x: 0,
     y: 0,
+    z: 0,
     scale: 1,
     rotation: 0,
+    rotX: 0,
+    rotY: 0,
+    perspectiveFov: 45,
+    backfaceCull: false,
+    motionBlur: 0,
     opacity: 1,
     blendMode: 'normal',
     shake: 0,
@@ -561,6 +665,21 @@ export function defaultTransform(): ClipTransform {
     cropBottom: 0,
     cropLeft: 0,
     cropRight: 0,
+  };
+}
+
+export function defaultModel3DConfig(): Model3DConfig {
+  return {
+    animationName: null,
+    animationSpeed: 1,
+    animationLoop: true,
+    lightPreset: 'studio',
+    ambientIntensity: 0.65,
+    keyLightIntensity: 1.4,
+    keyLightAzimuthDeg: 35,
+    keyLightElevationDeg: 45,
+    autoSpinYDegPerSec: 0,
+    exposure: 1.0,
   };
 }
 

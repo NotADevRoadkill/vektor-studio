@@ -60,6 +60,12 @@ pub struct ExportTrack {
     pub pan: f64,
     #[serde(default)]
     pub auto_silence_drop: bool,
+    #[serde(default)]
+    pub duck_depth_db: Option<f64>,
+    #[serde(default)]
+    pub duck_attack_sec: Option<f64>,
+    #[serde(default)]
+    pub duck_release_sec: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -69,7 +75,9 @@ pub struct ExportKeyframe {
     pub time_offset_sec: f64,
     pub value: f64,
     #[serde(default = "default_easing")]
-    pub easing: String, // "linear" | "easeInOut" | "easeOut" | "easeOutBack"
+    pub easing: String, // "linear" | "easeInOut" | "easeOut" | "easeOutBack" | "bezier"
+    #[serde(default)]
+    pub bezier: Option<[f64; 4]>,
 }
 
 fn default_easing() -> String {
@@ -84,11 +92,21 @@ pub struct ExportKeyframes {
     #[serde(default)]
     pub y: Vec<ExportKeyframe>,
     #[serde(default)]
+    pub z: Vec<ExportKeyframe>,
+    #[serde(default)]
     pub scale: Vec<ExportKeyframe>,
     #[serde(default)]
     pub rotation: Vec<ExportKeyframe>,
     #[serde(default)]
+    pub rot_x: Vec<ExportKeyframe>,
+    #[serde(default)]
+    pub rot_y: Vec<ExportKeyframe>,
+    #[serde(default)]
     pub opacity: Vec<ExportKeyframe>,
+    #[serde(default)]
+    pub volume: Vec<ExportKeyframe>,
+    #[serde(default)]
+    pub pan: Vec<ExportKeyframe>,
 }
 
 impl ExportKeyframes {
@@ -101,9 +119,19 @@ impl ExportKeyframes {
         };
         anim(&self.x)
             || anim(&self.y)
+            || anim(&self.z)
             || anim(&self.scale)
             || anim(&self.rotation)
+            || anim(&self.rot_x)
+            || anim(&self.rot_y)
             || anim(&self.opacity)
+            || anim(&self.volume)
+            || anim(&self.pan)
+    }
+
+    pub fn has_3d_animation(&self) -> bool {
+        let any_nonzero = |kfs: &[ExportKeyframe]| kfs.iter().any(|k| k.value.abs() > 1e-4);
+        any_nonzero(&self.z) || any_nonzero(&self.rot_x) || any_nonzero(&self.rot_y)
     }
 }
 
@@ -149,15 +177,42 @@ impl Default for ExportChromaKey {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct ExportMaskPoint {
+    pub x: f64,
+    pub y: f64,
+    #[serde(default)]
+    pub cx1: Option<f64>,
+    #[serde(default)]
+    pub cy1: Option<f64>,
+    #[serde(default)]
+    pub cx2: Option<f64>,
+    #[serde(default)]
+    pub cy2: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportMaskTrackOffset {
+    pub time_offset_sec: f64,
+    pub dx: f64,
+    pub dy: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ExportMask {
     #[serde(default = "default_none")]
-    pub shape: String, // "none" | "rect" | "ellipse"
+    pub shape: String, // "none" | "rect" | "ellipse" | "polygon"
     #[serde(default = "default_mask_feather")]
     pub feather: f64,
     #[serde(default = "default_mask_radius")]
     pub radius: f64,
     #[serde(default)]
     pub invert: bool,
+    #[serde(default)]
+    pub points: Vec<ExportMaskPoint>,
+    #[serde(default)]
+    pub track_offsets: Vec<ExportMaskTrackOffset>,
 }
 
 fn default_none() -> String {
@@ -177,8 +232,103 @@ impl Default for ExportMask {
             feather: 0.05,
             radius: 0.42,
             invert: false,
+            points: Vec::new(),
+            track_offsets: Vec::new(),
         }
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportModel3DConfig {
+    #[serde(default)]
+    pub animation_name: Option<String>,
+    #[serde(default = "default_one")]
+    pub animation_speed: f64,
+    #[serde(default = "default_true")]
+    pub animation_loop: bool,
+    #[serde(default = "default_light_preset")]
+    pub light_preset: String, // "studio" | "dramatic" | "neon" | "flat"
+    #[serde(default = "default_ambient")]
+    pub ambient_intensity: f64,
+    #[serde(default = "default_key_light")]
+    pub key_light_intensity: f64,
+    #[serde(default = "default_key_az")]
+    pub key_light_azimuth_deg: f64,
+    #[serde(default = "default_key_el")]
+    pub key_light_elevation_deg: f64,
+    #[serde(default)]
+    pub auto_spin_y_deg_per_sec: f64,
+    #[serde(default = "default_one")]
+    pub exposure: f64,
+}
+
+fn default_light_preset() -> String {
+    "studio".to_string()
+}
+fn default_ambient() -> f64 {
+    0.65
+}
+fn default_key_light() -> f64 {
+    1.4
+}
+fn default_key_az() -> f64 {
+    35.0
+}
+fn default_key_el() -> f64 {
+    45.0
+}
+
+impl Default for ExportModel3DConfig {
+    fn default() -> Self {
+        Self {
+            animation_name: None,
+            animation_speed: 1.0,
+            animation_loop: true,
+            light_preset: default_light_preset(),
+            ambient_intensity: default_ambient(),
+            key_light_intensity: default_key_light(),
+            key_light_azimuth_deg: default_key_az(),
+            key_light_elevation_deg: default_key_el(),
+            auto_spin_y_deg_per_sec: 0.0,
+            exposure: 1.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportSpeedRampPoint {
+    pub time_offset_sec: f64,
+    pub speed: f64,
+    #[serde(default = "default_easing")]
+    pub easing: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportAudioReactiveBinding {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_master_str")]
+    pub source_track_id: String,
+    pub target: String, // "scale" | "shake" | "z" | "rotY" | "exposure"
+    #[serde(default = "default_half")]
+    pub sensitivity: f64,
+    #[serde(default = "default_ar_smooth")]
+    pub smoothing: f64,
+    #[serde(default = "default_ar_thresh")]
+    pub threshold: f64,
+}
+
+fn default_master_str() -> String {
+    "master".to_string()
+}
+fn default_ar_smooth() -> f64 {
+    0.35
+}
+fn default_ar_thresh() -> f64 {
+    0.15
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -346,6 +496,18 @@ pub struct ExportClip {
     pub effect: Option<ExportEffectConfig>,
     #[serde(default)]
     pub effects: Vec<ExportClipEffect>,
+    #[serde(default)]
+    pub model3d: Option<ExportModel3DConfig>,
+    #[serde(default)]
+    pub speed_ramp: Vec<ExportSpeedRampPoint>,
+    #[serde(default)]
+    pub audio_reactive: Vec<ExportAudioReactiveBinding>,
+    #[serde(default)]
+    pub subject_matte_path: Option<String>,
+    #[serde(default)]
+    pub compound_clips: Vec<ExportClip>,
+    #[serde(default)]
+    pub compound_tracks: Vec<ExportTrack>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
@@ -362,8 +524,20 @@ pub struct ExportViewportMask {
 pub struct ExportTransform {
     pub x: f64,        // normalized -1..1
     pub y: f64,        // normalized -1..1
+    #[serde(default)]
+    pub z: f64,        // -2..2 depth offset
     pub scale: f64,    // 1.0 = fit
-    pub rotation: f64, // degrees
+    pub rotation: f64, // degrees (Z roll)
+    #[serde(default)]
+    pub rot_x: f64,    // degrees (X pitch)
+    #[serde(default)]
+    pub rot_y: f64,    // degrees (Y yaw)
+    #[serde(default = "default_fov")]
+    pub perspective_fov: f64, // vertical FOV degrees
+    #[serde(default)]
+    pub backface_cull: bool,
+    #[serde(default)]
+    pub motion_blur: f64, // 0..1 directional shutter blur
     pub opacity: f64,  // 0..1
     #[serde(default = "default_blend")]
     pub blend_mode: String, // "normal" | "multiply" | "screen" | "overlay" | "add"
@@ -379,6 +553,10 @@ pub struct ExportTransform {
     pub crop_right: f64,
 }
 
+fn default_fov() -> f64 {
+    45.0
+}
+
 fn default_blend() -> String {
     "normal".to_string()
 }
@@ -392,8 +570,14 @@ impl Default for ExportTransform {
         Self {
             x: 0.0,
             y: 0.0,
+            z: 0.0,
             scale: 1.0,
             rotation: 0.0,
+            rot_x: 0.0,
+            rot_y: 0.0,
+            perspective_fov: 45.0,
+            backface_cull: false,
+            motion_blur: 0.0,
             opacity: 1.0,
             blend_mode: "normal".to_string(),
             shake: 0.0,

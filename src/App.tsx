@@ -22,6 +22,7 @@ import { TopBar } from './components/TopBar';
 import { MediaBin } from './components/MediaBin';
 import { Viewport } from './components/Viewport';
 import { Inspector } from './components/Inspector';
+import { CurveEditor } from './components/CurveEditor';
 import { TimelineCanvas } from './components/TimelineCanvas';
 import { ExportModal } from './components/ExportModal';
 import { PublishModal } from './components/PublishModal';
@@ -130,6 +131,9 @@ export const App: React.FC = () => {
         },
         onOpenProject: (path) => {
           void openProjectFromPath(path, true);
+        },
+        onPatchTimeline: (patch) => {
+          useEditorStore.getState().applyLiveTimelinePatch(patch as Parameters<ReturnType<typeof useEditorStore.getState>['applyLiveTimelinePatch']>[0]);
         },
       });
 
@@ -460,6 +464,7 @@ export const App: React.FC = () => {
         <Viewport />
         <Inspector />
       </main>
+      <CurveEditor />
       <TimelineCanvas />
       <ExportModal />
       <PublishModal />

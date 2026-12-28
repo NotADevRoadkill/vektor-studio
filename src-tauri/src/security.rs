@@ -7,9 +7,11 @@ use std::path::{Component, Path, PathBuf};
 pub const MEDIA_EXTENSIONS: &[&str] = &[
     "mp4", "mov", "mkv", "webm", "avi", "m4v", "ts", "mts", "m2ts", "wmv", "flv", "mp3", "wav",
     "flac", "aac", "m4a", "ogg", "opus", "wma", "aiff", "png", "jpg", "jpeg", "webp", "bmp", "gif",
+    "glb", "gltf",
 ];
 
 pub const VIDEO_OUTPUT_EXTENSIONS: &[&str] = &["mp4", "mov", "mkv", "webm"];
+pub const IMAGE_OUTPUT_EXTENSIONS: &[&str] = &["png", "webp", "jpg", "jpeg"];
 pub const PROJECT_READ_EXTENSIONS: &[&str] = &["vektor", "json"];
 pub const PROJECT_WRITE_EXTENSIONS: &[&str] = &["vektor"];
 pub const SRT_EXTENSIONS: &[&str] = &["srt"];
@@ -17,7 +19,7 @@ pub const LUT_EXTENSIONS: &[&str] = &["cube"];
 pub const REVEAL_EXTENSIONS: &[&str] = &[
     "mp4", "mov", "mkv", "webm", "avi", "m4v", "ts", "mts", "m2ts", "wmv", "flv", "mp3", "wav",
     "flac", "aac", "m4a", "ogg", "opus", "wma", "aiff", "png", "jpg", "jpeg", "webp", "bmp", "gif",
-    "vektor", "json", "srt", "cube",
+    "glb", "gltf", "vektor", "json", "srt", "cube",
 ];
 
 const BLOCKED_EXECUTABLE_EXTENSIONS: &[&str] = &[
@@ -479,6 +481,8 @@ mod tests {
                 peaks_file: None,
                 sprite_file: None,
                 sprite_meta: None,
+                model_animations: None,
+                model_mesh_count: None,
             },
         );
 
@@ -521,6 +525,12 @@ mod tests {
                 graphic: None,
                 effect: None,
                 effects: vec![],
+                model3d: None,
+                speed_ramp: vec![],
+                audio_reactive: vec![],
+                subject_matte_path: None,
+                compound_clips: vec![],
+                compound_tracks: vec![],
             }],
             captions: vec![],
             background_fill: "black".into(),

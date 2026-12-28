@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Camera,
   ChevronLeft,
   ChevronRight,
   Frame,
@@ -20,21 +21,41 @@ import {
   WebGLCompositor,
   type RenderLayer,
 } from '../engine/WebGLCompositor';
+import { ThreeSceneRenderer } from '../engine/ThreeSceneRenderer';
 import { AudioEngine, type StereoMeterLevels } from '../engine/AudioEngine';
 import { assetCache } from '../engine/AssetCache';
 import { formatTimecode } from '../lib/formatters';
-import { defaultTransform, type PreviewScale } from '../types/project';
+import {
+  evaluateAudioReactiveBindings,
+  evaluateSpeedRampSourceTime,
+  evaluateSpeedRampSpeed,
+  samplePeakEnergy,
+} from '../lib/speedRamp';
+import {
+  buildCacheUrl,
+  buildMediaUrl,
+  pickSaveStillPath,
+  saveStillImage,
+} from '../lib/tauriBridge';
+import { defaultTransform, type PreviewScale, type TimelineClip } from '../types/project';
 import { ContextMenu, type ContextMenuState } from './ContextMenu';
 
 export const Viewport: React.FC = () => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const poolRef = useRef<VideoDecoderPool | null>(null);
   const compRef = useRef<WebGLCompositor | null>(null);
+  const threeRef = useRef<ThreeSceneRenderer | null>(null);
   const audioRef = useRef<AudioEngine | null>(null);
+  const matteVideosRef = useRef<Map<string, HTMLVideoElement>>(new Map());
+  const stillCaptureReqRef = useRef<{
+    mime: 'image/png' | 'image/webp';
+    resolve: (url: string | null) => void;
+  } | null>(null);
   const dragStateRef = useRef<{
     clipId: string;
     mode:
       | 'move-video'
+      | 'tilt-3d'
       | 'scale-video'
       | 'rotate-video'
       | 'move-text'
@@ -51,10 +72,13 @@ export const Viewport: React.FC = () => {
     origY: number;
     origScale: number;
     origRot: number;
+    origRotX?: number;
+    origRotY?: number;
     origFontSize: number;
     origRx?: number;
     origRy?: number;
   } | null>(null);
+  const [dragMaskIdx, setDragMaskIdx] = useState<number | null>(null);
 
   const [meter, setMeter] = useState<StereoMeterLevels>({
     leftDb: -60,
@@ -72,6 +96,10 @@ export const Viewport: React.FC = () => {
   const trackPickerActive = useEditorStore((s) => s.trackPickerActive);
   const trackInitBox = useEditorStore((s) => s.trackInitBox);
   const trackPreviewPath = useEditorStore((s) => s.trackPreviewPath);
+  const maskEditActive = useEditorStore((s) => s.maskEditActive);
+  const setMaskEditActive = useEditorStore((s) => s.setMaskEditActive);
+  const updateClipMask = useEditorStore((s) => s.updateClipMask);
+  const projectName = useEditorStore((s) => s.projectName);
   const setTrackPickerActive = useEditorStore((s) => s.setTrackPickerActive);
   const setTrackInitBox = useEditorStore((s) => s.setTrackInitBox);
   const showToast = useEditorStore((s) => s.showToast);
@@ -111,6 +139,7 @@ export const Viewport: React.FC = () => {
     poolRef.current?.setMemoryPressure(telemetry.memoryPressure);
     if (telemetry.memoryPressure === 'critical') {
       assetCache.purgeNonEssential();
+      threeRef.current?.purgeAll();
     }
   }, [telemetry?.memoryPressure]);
 
@@ -120,9 +149,11 @@ export const Viewport: React.FC = () => {
     if (!canvas) return;
     const pool = new VideoDecoderPool(3);
     const comp = new WebGLCompositor(canvas);
+    const three = new ThreeSceneRenderer();
     const audio = new AudioEngine();
     poolRef.current = pool;
     compRef.current = comp;
+    threeRef.current = three;
     audioRef.current = audio;
 
     let rafId = 0;
@@ -180,34 +211,63 @@ export const Viewport: React.FC = () => {
       const mediaMap = cachedMediaMap;
       const anySolo = cachedAnySolo;
 
-      // Sort visual layers bottom-to-top
-      const activeVisual = state.clips
-        .filter((c) => c.kind === 'video' || c.kind === 'image')
+      // Flatten any compound clips for live preview playback
+      const effectiveClips: TimelineClip[] = [];
+      for (const c of state.clips) {
+        if (c.kind === 'compound' && c.compoundClips?.length) {
+          for (const child of c.compoundClips) {
+            const absStart = c.startSec + child.startSec;
+            const clippedDur = Math.min(child.durationSec, Math.max(0.05, c.startSec + c.durationSec - absStart));
+            effectiveClips.push({ ...child, startSec: absStart, durationSec: clippedDur });
+          }
+        } else {
+          effectiveClips.push(c);
+        }
+      }
+
+      // Sort visual layers bottom-to-top (including 3D models)
+      const activeVisual = effectiveClips
+        .filter((c) => c.kind === 'video' || c.kind === 'image' || c.kind === 'model3d')
         .filter((c) => !trackMap.get(c.trackId)?.hidden)
         .filter((c) => t >= c.startSec && t < c.startSec + c.durationSec)
         .sort((a, b) => (trackMap.get(a.trackId)?.order ?? 0) - (trackMap.get(b.trackId)?.order ?? 0));
 
-      const activeGraphics = state.clips
+      const activeGraphics = effectiveClips
         .filter((c) => c.kind === 'graphic')
         .filter((c) => !trackMap.get(c.trackId)?.hidden)
         .filter((c) => t >= c.startSec && t < c.startSec + c.durationSec)
         .sort((a, b) => (trackMap.get(a.trackId)?.order ?? 0) - (trackMap.get(b.trackId)?.order ?? 0))
         .map((clip) => ({ clip, localTimeSec: t - clip.startSec }));
 
-      const activeAudioOnly = state.clips
+      const activeAudioOnly = effectiveClips
         .filter((c) => c.kind === 'audio')
         .filter((c) => t >= c.startSec && t < c.startSec + c.durationSec);
 
-      const activeText = state.clips
+      const activeText = effectiveClips
         .filter((c) => c.kind === 'text')
         .filter((c) => !trackMap.get(c.trackId)?.hidden)
         .filter((c) => t >= c.startSec && t < c.startSec + c.durationSec)
         .map((clip) => ({ clip, localTimeSec: t - clip.startSec }));
 
-      const activeAdjustments = state.clips
+      const activeAdjustments = effectiveClips
         .filter((c) => c.kind === 'adjustment')
         .filter((c) => !trackMap.get(c.trackId)?.hidden)
         .filter((c) => t >= c.startSec && t < c.startSec + c.durationSec);
+
+      // Peak lookup helper for Audio-Reactive bindings (0 CPU overhead when unused)
+      const sampleTrackAudioLevel = (sourceTrackId: string, smoothing: number) => {
+        let peak = 0;
+        for (const ac of effectiveClips) {
+          if (ac.muted || !ac.mediaId) continue;
+          if (sourceTrackId !== 'master' && ac.trackId !== sourceTrackId) continue;
+          if (t < ac.startSec || t > ac.startSec + ac.durationSec) continue;
+          const pData = assetCache.getPeaks(ac.mediaId);
+          if (!pData) continue;
+          const srcT = ac.sourceInSec + (t - ac.startSec) * Math.max(0.05, ac.speed || 1);
+          peak = Math.max(peak, samplePeakEnergy(pData.peaks, pData.binsPerSec, srcT, smoothing));
+        }
+        return peak;
+      };
 
       const activeCaps = state.captions.filter((c) => t >= c.startSec && t <= c.endSec);
 
@@ -238,17 +298,46 @@ export const Viewport: React.FC = () => {
           const asset = mediaMap.get(clip.mediaId);
           if (!asset) continue;
           const localTimeSec = t - clip.startSec;
+          const arDelta = clip.audioReactive?.some((b) => b.enabled)
+            ? evaluateAudioReactiveBindings(clip.audioReactive, sampleTrackAudioLevel)
+            : undefined;
+
+          if (clip.kind === 'model3d') {
+            const url = buildMediaUrl(
+              bootstrap.mediaServerPort,
+              bootstrap.mediaServerToken,
+              asset.id,
+              'original'
+            );
+            const cvs = three.renderModelFrame(
+              clip,
+              url,
+              localTimeSec,
+              canvas.width || 960,
+              canvas.height || 540,
+              arDelta
+            );
+            if (cvs) {
+              layers.push({ clip, source: cvs, localTimeSec, audioReactiveDelta: arDelta });
+              videoStateStamp += `3d:${clip.id}:${Math.round(localTimeSec * 1000)};`;
+            } else {
+              // Model still loading asynchronously -> force refresh next frame
+              videoStateStamp += `3dload:${clip.id}:${Math.floor(now / 120)};`;
+            }
+            continue;
+          }
 
           if (clip.kind === 'image') {
             const img = pool.acquireImage(asset, bootstrap.mediaServerPort, bootstrap.mediaServerToken);
             if (img) {
-              layers.push({ clip, source: img, localTimeSec });
+              layers.push({ clip, source: img, localTimeSec, audioReactiveDelta: arDelta });
               videoStateStamp += `i:${asset.id}:${img.naturalWidth};`;
             }
             continue;
           }
 
-          const targetMediaSec = clip.sourceInSec + localTimeSec * clip.speed;
+          const targetMediaSec = evaluateSpeedRampSourceTime(clip, localTimeSec);
+          const instSpeed = evaluateSpeedRampSpeed(clip, localTimeSec);
           const shared = sharedVideoMap.get(asset.id);
           let video: HTMLVideoElement;
           const track = trackMap.get(clip.trackId);
@@ -258,7 +347,7 @@ export const Viewport: React.FC = () => {
             shared &&
             clipAudioMuted &&
             Math.abs(shared.targetSec - targetMediaSec) < 0.05 &&
-            Math.abs(shared.speed - clip.speed) < 0.01
+            Math.abs(shared.speed - instSpeed) < 0.01
           ) {
             video = shared.video;
           } else {
@@ -275,15 +364,18 @@ export const Viewport: React.FC = () => {
               clip.id,
               targetMediaSec,
               state.isPlaying,
-              state.shuttleRate * clip.speed
+              state.shuttleRate * instSpeed
             );
             if (!shared) {
-              sharedVideoMap.set(asset.id, { video, targetSec: targetMediaSec, speed: clip.speed });
+              sharedVideoMap.set(asset.id, { video, targetSec: targetMediaSec, speed: instSpeed });
             }
             if (asset.hasAudio) {
               const shouldDuck =
                 (track?.autoSilenceDrop ?? false) &&
                 Array.from(impactTrackIds).some((tid) => tid !== clip.trackId);
+              const duckGain = shouldDuck
+                ? Math.pow(10, (track?.duckDepthDb ?? -60) / 20)
+                : 1.0;
               audio.attachAndMix(
                 video,
                 clip,
@@ -291,14 +383,50 @@ export const Viewport: React.FC = () => {
                 anySolo,
                 localTimeSec,
                 state.isPlaying && state.shuttleRate > 0,
-                shouldDuck ? 0.0 : 1.0
+                shouldDuck ? (track?.duckDepthDb !== undefined ? duckGain : 0.0) : 1.0
               );
             } else {
               video.muted = true;
             }
           }
+
+          // Optional AI Subject Cutout matte video sync
+          let matteSource: HTMLVideoElement | null = null;
+          if (clip.subjectMattePath) {
+            const fname = clip.subjectMattePath.split(/[\\/]/).pop();
+            if (fname) {
+              let mv = matteVideosRef.current.get(clip.id);
+              const mUrl = buildCacheUrl(
+                bootstrap.mediaServerPort,
+                bootstrap.mediaServerToken,
+                'mattes',
+                fname
+              );
+              if (!mv) {
+                mv = document.createElement('video');
+                mv.crossOrigin = 'anonymous';
+                mv.muted = true;
+                mv.playsInline = true;
+                mv.preload = 'auto';
+                mv.src = mUrl;
+                matteVideosRef.current.set(clip.id, mv);
+              } else if (mv.src !== mUrl) {
+                mv.src = mUrl;
+              }
+              if (mv.readyState >= 1 && Math.abs(mv.currentTime - localTimeSec) > 0.06) {
+                mv.currentTime = Math.max(0, localTimeSec);
+              }
+              if (state.isPlaying && mv.paused && mv.readyState >= 2) {
+                void mv.play().catch(() => {});
+              } else if (!state.isPlaying && !mv.paused) {
+                mv.pause();
+              }
+              if (mv.readyState >= 2) matteSource = mv;
+            }
+          }
+
           if (video.readyState >= 2) {
-            layers.push({ clip, source: video, localTimeSec });
+            layers.push({ clip, source: video, matteSource, localTimeSec, audioReactiveDelta: arDelta });
             videoStateStamp += `v:${clip.id}:${video.readyState}:${Math.round(video.currentTime * 1000)};`;
           }
         }
@@ -375,7 +503,7 @@ export const Viewport: React.FC = () => {
         state.captions === lastCaptionsRef &&
         state.captionStyle === lastCapStyleRef;
 
-      if (!state.isPlaying && refsUnchanged && idleSig === lastIdleSig) {
+      if (!state.isPlaying && refsUnchanged && idleSig === lastIdleSig && !stillCaptureReqRef.current) {
         if (now - lastMeterUpdate >= 120) {
           lastMeterUpdate = now;
           setMeter(audio.sampleLevels(false));
@@ -393,7 +521,7 @@ export const Viewport: React.FC = () => {
       comp.resizeForPreview(
         state.projectWidth,
         state.projectHeight,
-        state.previewScale,
+        stillCaptureReqRef.current ? 'full' : state.previewScale,
         state.isPlaying,
         lastFrameMs
       );
@@ -410,6 +538,13 @@ export const Viewport: React.FC = () => {
         activeGraphics
       );
       lastFrameMs = performance.now() - renderStart;
+
+      // Capture graded still / thumbnail in the SAME WebGL turn (works with preserveDrawingBuffer: false!)
+      if (stillCaptureReqRef.current) {
+        const req = stillCaptureReqRef.current;
+        stillCaptureReqRef.current = null;
+        void comp.captureStillDataUrl(req.mime, 0.96).then((url) => req.resolve(url));
+      }
 
       // Throttle tiny 96x54 scope readback to 12 Hz ONLY when Color Scopes are open
       if (state.showScopes && now - lastScopeUpdate >= 84) {
@@ -440,7 +575,13 @@ export const Viewport: React.FC = () => {
       cancelAnimationFrame(rafId);
       pool.disposeAll();
       comp.dispose();
+      three.dispose();
       audio.dispose();
+      for (const mv of matteVideosRef.current.values()) {
+        mv.pause();
+        mv.src = '';
+      }
+      matteVideosRef.current.clear();
     };
   }, []);
 
@@ -486,17 +627,19 @@ export const Viewport: React.FC = () => {
       e.currentTarget.setPointerCapture(e.pointerId);
       return;
     }
-    if (clip.kind !== 'video' && clip.kind !== 'image') return;
+    if (clip.kind !== 'video' && clip.kind !== 'image' && clip.kind !== 'model3d') return;
     beginBatchEdit();
     dragStateRef.current = {
       clipId: clip.id,
-      mode: 'move-video',
+      mode: e.altKey ? 'tilt-3d' : 'move-video',
       startX: e.clientX,
       startY: e.clientY,
       origX: clip.transform.x,
       origY: clip.transform.y,
       origScale: clip.transform.scale,
       origRot: clip.transform.rotation,
+      origRotX: clip.transform.rotX ?? 0,
+      origRotY: clip.transform.rotY ?? 0,
       origFontSize: 48,
     };
     e.currentTarget.setPointerCapture(e.pointerId);
@@ -507,7 +650,13 @@ export const Viewport: React.FC = () => {
     if (!drag || !canvasRef.current) return;
     const rect = canvasRef.current.getBoundingClientRect();
 
-    if (drag.mode === 'move-video') {
+    if (drag.mode === 'tilt-3d') {
+      const dyDeg = ((e.clientX - drag.startX) / Math.max(1, rect.width)) * 180;
+      const dxDeg = ((e.clientY - drag.startY) / Math.max(1, rect.height)) * 180;
+      const nextRotY = Math.max(-180, Math.min(180, Math.round(((drag.origRotY ?? 0) + dyDeg) * 10) / 10));
+      const nextRotX = Math.max(-180, Math.min(180, Math.round(((drag.origRotX ?? 0) + dxDeg) * 10) / 10));
+      updateClipTransform(drag.clipId, { rotX: nextRotX, rotY: nextRotY }, false);
+    } else if (drag.mode === 'move-video') {
       const dx = ((e.clientX - drag.startX) / Math.max(1, rect.width)) * 2;
       const dy = ((e.clientY - drag.startY) / Math.max(1, rect.height)) * 2;
       let nx = drag.origX + dx;
@@ -997,6 +1146,98 @@ export const Viewport: React.FC = () => {
               );
             })()}
 
+            {/* Interactive Polygon / Bezier Mask Editor Overlay */}
+            {maskEditActive && selectedClip && selectedClip.mask?.shape === 'polygon' && (
+              <svg
+                className="motion-trail-svg"
+                style={{ pointerEvents: 'auto', cursor: 'crosshair' }}
+                viewBox="0 0 100 100"
+                preserveAspectRatio="none"
+                onPointerMove={(e) => {
+                  if (dragMaskIdx === null) return;
+                  const rect = e.currentTarget.getBoundingClientRect();
+                  const u = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
+                  const v = Math.max(0, Math.min(1, (e.clientY - rect.top) / Math.max(1, rect.height)));
+                  const pts = [...(selectedClip.mask?.points ?? [])];
+                  if (pts[dragMaskIdx]) {
+                    pts[dragMaskIdx] = { ...pts[dragMaskIdx], x: Number(u.toFixed(3)), y: Number(v.toFixed(3)) };
+                    updateClipMask(selectedClip.id, { points: pts }, false);
+                  }
+                }}
+                onPointerUp={() => setDragMaskIdx(null)}
+                onDoubleClick={(e) => {
+                  const rect = e.currentTarget.getBoundingClientRect();
+                  const u = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
+                  const v = Math.max(0, Math.min(1, (e.clientY - rect.top) / Math.max(1, rect.height)));
+                  const pts = [...(selectedClip.mask?.points ?? []), { x: Number(u.toFixed(3)), y: Number(v.toFixed(3)) }];
+                  updateClipMask(selectedClip.id, { points: pts }, true);
+                }}
+              >
+                {(selectedClip.mask.points?.length ?? 0) >= 2 && (
+                  <polygon
+                    points={(selectedClip.mask.points ?? [])
+                      .map((p) => `${(p.x * 100).toFixed(2)},${(p.y * 100).toFixed(2)}`)
+                      .join(' ')}
+                    fill="rgba(34, 211, 238, 0.14)"
+                    stroke="#22D3EE"
+                    strokeWidth="0.6"
+                    vectorEffect="non-scaling-stroke"
+                  />
+                )}
+                {(selectedClip.mask.points ?? []).map((pt, idx) => (
+                  <circle
+                    key={idx}
+                    cx={pt.x * 100}
+                    cy={pt.y * 100}
+                    r="1.8"
+                    fill="#FACC15"
+                    stroke="#0A0C10"
+                    strokeWidth="0.4"
+                    vectorEffect="non-scaling-stroke"
+                    style={{ cursor: 'grab' }}
+                    onPointerDown={(ev) => {
+                      ev.stopPropagation();
+                      setDragMaskIdx(idx);
+                    }}
+                    onContextMenu={(ev) => {
+                      ev.preventDefault();
+                      ev.stopPropagation();
+                      const pts = (selectedClip.mask?.points ?? []).filter((_, j) => j !== idx);
+                      if (pts.length >= 3) updateClipMask(selectedClip.id, { points: pts }, true);
+                    }}
+                  />
+                ))}
+              </svg>
+            )}
+            {maskEditActive && (
+              <div
+                style={{
+                  position: 'absolute',
+                  top: 8,
+                  left: '50%',
+                  transform: 'translateX(-50%)',
+                  background: 'rgba(15,23,42,0.9)',
+                  color: '#22D3EE',
+                  fontSize: 11,
+                  padding: '4px 10px',
+                  borderRadius: 999,
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: 8,
+                  pointerEvents: 'auto',
+                }}
+              >
+                <span>Mask Edit: Drag vertices · Double-click to add · Right-click to remove</span>
+                <button
+                  className="chip-btn active"
+                  style={{ fontSize: 10, padding: '1px 6px' }}
+                  onClick={() => setMaskEditActive(false)}
+                >
+                  Done
+                </button>
+              </div>
+            )}
+
             {/* Lightweight Dotted Motion Track Path + Current Anchor Reticle (0 WebGL overhead) */}
             {trailVisible && motionTrail && (
               <svg
@@ -1151,6 +1392,32 @@ export const Viewport: React.FC = () => {
           <span className="pill mono" title="Live WebGL2 Preview FPS">
             {previewFps} FPS
           </span>
+          <button
+            className="icon-btn square"
+            title="Export Graded Still / Thumbnail (PNG/WebP)"
+            onClick={async () => {
+              const outPath = await pickSaveStillPath(projectName || 'vektor');
+              if (!outPath) return;
+              const mime: 'image/png' | 'image/webp' = outPath.toLowerCase().endsWith('.webp')
+                ? 'image/webp'
+                : 'image/png';
+              const dataUrl = await new Promise<string | null>((resolve) => {
+                stillCaptureReqRef.current = { mime, resolve };
+              });
+              if (!dataUrl) {
+                showToast('Still capture failed');
+                return;
+              }
+              try {
+                await saveStillImage(outPath, dataUrl);
+                showToast(`Saved graded still: ${outPath.split(/[\\/]/).pop()}`);
+              } catch (e) {
+                showToast(`Still export failed: ${String(e)}`);
+              }
+            }}
+          >
+            <Camera size={14} />
+          </button>
           <button
             className={`icon-btn square ${showSafeZones ? 'active-cyan' : ''}`}
             onClick={toggleSafeZones}

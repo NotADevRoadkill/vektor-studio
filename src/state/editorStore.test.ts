@@ -355,4 +355,83 @@ describe('editorStore timeline & magnetic engine', () => {
     useEditorStore.getState().markSaved(rev2);
     expect(useEditorStore.getState().revision === useEditorStore.getState().lastSavedRevision).toBe(true);
   });
+
+  it('supports v0.6.0 2.5D/3D keyframes, Bezier easing, model3d clips, rippleDeleteRange, compounds & live sync', () => {
+    // 1. Import & place a .glb model3d asset onto V2
+    const glbAsset: MediaAsset = {
+      ...makeAsset('glb1', 5),
+      mediaType: 'model3d',
+      name: 'Mascot.glb',
+      path: 'C:/models/Mascot.glb',
+      hasAudio: false,
+      needsProxy: false,
+      modelAnimations: ['Idle', 'Wave'],
+      modelMeshCount: 4,
+    };
+    useEditorStore.getState().addMediaAssets([glbAsset]);
+    useEditorStore.getState().appendMediaToTimeline('glb1');
+    const modelClip = useEditorStore.getState().clips.find((c) => c.kind === 'model3d')!;
+    expect(modelClip).toBeDefined();
+    expect(modelClip.trackId).toBe('v2');
+    expect(modelClip.model3d?.animationName).toBe('Idle');
+
+    // 2. Keyframe z, rotX, rotY, and volume with cubic Bezier easing
+    useEditorStore.getState().setKeyframeValueAt(modelClip.id, 'rotY', 0, 0, 'linear');
+    useEditorStore.getState().setKeyframeValueAt(modelClip.id, 'rotY', 2, 90, 'bezier');
+    useEditorStore.getState().updateKeyframe(
+      modelClip.id,
+      'rotY',
+      useEditorStore.getState().clips.find((c) => c.id === modelClip.id)!.keyframes.rotY![1].id,
+      { bezier: [0.16, 1, 0.3, 1] }
+    );
+    const updatedModel = useEditorStore.getState().clips.find((c) => c.id === modelClip.id)!;
+    // Whip ease-out curve at midpoint t=1s should exceed linear 45 deg
+    expect(evaluateKeyframedValue(updatedModel, 'rotY', 1)).toBeGreaterThan(68);
+
+    // 3. Transcript rippleDeleteRange splits & closes gaps across clips and captions
+    useEditorStore.getState().newProject();
+    useEditorStore.setState({ media: [makeAsset('m1', 10)] });
+    useEditorStore.getState().appendMediaToTimeline('m1'); // 0..10s
+    useEditorStore.getState().setCaptions([
+      {
+        id: 'cap1',
+        startSec: 1,
+        endSec: 6,
+        text: 'hello um world',
+        words: [
+          { word: 'hello', startSec: 1, endSec: 2 },
+          { word: 'um', startSec: 2.5, endSec: 4.5 },
+          { word: 'world', startSec: 5, endSec: 6 },
+        ],
+      },
+    ]);
+    useEditorStore.getState().rippleDeleteRange(2.5, 4.5);
+    const afterRipple = useEditorStore.getState().clips;
+    expect(afterRipple.length).toBe(2);
+    expect(afterRipple[0].durationSec).toBeCloseTo(2.5);
+    expect(afterRipple[1].startSec).toBeCloseTo(2.5);
+    expect(afterRipple[1].sourceInSec).toBeCloseTo(4.5);
+    expect(useEditorStore.getState().captions[0].text).toBe('hello world');
+    expect(useEditorStore.getState().captions[0].words?.[1].startSec).toBeCloseTo(3.0);
+
+    // 4. Compound clip pack + unpack round-trip
+    const ids = useEditorStore.getState().clips.map((c) => c.id);
+    useEditorStore.getState().selectClips(ids);
+    useEditorStore.getState().groupSelectedIntoCompound();
+    expect(useEditorStore.getState().clips.length).toBe(1);
+    const comp = useEditorStore.getState().clips[0];
+    expect(comp.kind).toBe('compound');
+    expect(comp.compoundClips?.length).toBe(2);
+    useEditorStore.getState().unpackCompoundClip(comp.id);
+    expect(useEditorStore.getState().clips.length).toBe(2);
+
+    // 5. Live MCP Timeline Patch applies undoably
+    useEditorStore.getState().applyLiveTimelinePatch({
+      width: 1080,
+      height: 1920,
+      label: 'MCP 9:16 Live Patch',
+    });
+    expect(useEditorStore.getState().projectWidth).toBe(1080);
+    expect(useEditorStore.getState().projectHeight).toBe(1920);
+  });
 });

@@ -93,6 +93,7 @@ pub async fn start_media_server(
         .route("/cache/{subdir}/{filename}", get(serve_cache))
         .route("/api/status", get(api_status))
         .route("/api/open-project", post(api_open_project))
+        .route("/api/patch-timeline", post(api_patch_timeline))
         .layer(cors)
         .with_state(state);
 
@@ -147,6 +148,25 @@ async fn api_open_project(
         }
     }
     (StatusCode::OK, "ok").into_response()
+}
+
+async fn api_patch_timeline(
+    Query(query): Query<CacheQuery>,
+    State(state): State<MediaServerState>,
+    Json(payload): Json<serde_json::Value>,
+) -> Response {
+    if query.token.as_deref() != Some(state.token.as_str()) {
+        return (StatusCode::UNAUTHORIZED, "Invalid session token").into_response();
+    }
+    if let Some(ref handle) = state.app_handle {
+        let _ = handle.emit("app:patch_timeline", payload);
+        if let Some(win) = handle.get_webview_window("main") {
+            let _ = win.unminimize();
+        }
+        (StatusCode::OK, Json(serde_json::json!({ "ok": true }))).into_response()
+    } else {
+        (StatusCode::SERVICE_UNAVAILABLE, "No live app window attached").into_response()
+    }
 }
 
 async fn serve_media(
@@ -326,6 +346,8 @@ fn guess_mime(path: &PathBuf) -> &'static str {
         Some("webp") => "image/webp",
         Some("jpg") | Some("jpeg") => "image/jpeg",
         Some("png") => "image/png",
+        Some("glb") => "model/gltf-binary",
+        Some("gltf") => "model/gltf+json",
         Some("peaks") => "application/octet-stream",
         _ => "application/octet-stream",
     }

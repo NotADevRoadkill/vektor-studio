@@ -4,6 +4,7 @@ use crate::export::analyzer::{
 };
 use crate::export::ass_captions::{compile_ass_script, escape_ass_filter_path};
 use crate::export::graphics::{render_or_get_cached_graphic, RenderedGraphic};
+use crate::export::render3d::prepare_3d_clips;
 use crate::export::subpixel::{
     clip_has_active_ken_burns, prepare_subpixel_clips, RenderedSubpixelClip,
 };
@@ -626,7 +627,7 @@ pub fn prepare_clip_inputs_full(
     let mut hwaccel_count: usize = 0;
 
     for clip in &req.clips {
-        if !matches!(clip.kind.as_str(), "video" | "audio" | "image" | "graphic") {
+        if !matches!(clip.kind.as_str(), "video" | "audio" | "image" | "graphic" | "model3d") {
             continue;
         }
         let clip_start_f = sec_to_frame(clip.start_sec, fps);
@@ -1419,10 +1420,12 @@ pub fn compile_filter_complex_full(
     let mut visual_clips: Vec<&ExportClip> = req
         .clips
         .iter()
-        .filter(|c| matches!(c.kind.as_str(), "video" | "image" | "graphic"))
+        .filter(|c| matches!(c.kind.as_str(), "video" | "image" | "graphic" | "model3d"))
         .filter(|c| {
             if c.kind == "graphic" {
                 graphics_map.contains_key(&c.id)
+            } else if c.kind == "model3d" {
+                subpixel_map.contains_key(&c.id)
             } else {
                 c.media_id
                     .as_ref()
@@ -2085,11 +2088,13 @@ pub fn compile_filter_complex_full(
                             time_offset_sec: 0.0,
                             value: 0.72,
                             easing: "linear".into(),
+                            bezier: None,
                         },
                         ExportKeyframe {
                             time_offset_sec: pop_dur,
                             value: 1.0,
                             easing: "easeOutBack".into(),
+                            bezier: None,
                         },
                     ]
                 } else {
@@ -2107,11 +2112,13 @@ pub fn compile_filter_complex_full(
                             time_offset_sec: 0.0,
                             value: (clip.transform.scale * kb.start_scale).max(0.05),
                             easing: "linear".into(),
+                            bezier: None,
                         },
                         ExportKeyframe {
                             time_offset_sec: clip.duration_sec.max(0.05),
                             value: (clip.transform.scale * kb.end_scale).max(0.05),
                             easing: kb.easing.clone(),
+                            bezier: None,
                         },
                     ]
                 } else {
@@ -3397,7 +3404,27 @@ fn compile_audio_filter_lines(
             achain.push("loudnorm=I=-14:TP=-1.5:LRA=11".to_string());
         }
 
-        if (gain - 1.0).abs() > 0.01 {
+        if clip.keyframes.volume.len() >= 2 {
+            let clip_trim_offset = (range_start - clip.start_sec).max(0.0);
+            let mut kfs = clip.keyframes.volume.clone();
+            kfs.sort_by(|a, b| a.time_offset_sec.total_cmp(&b.time_offset_sec));
+            let track_vol = track.map(|t| t.volume).unwrap_or(1.0);
+            let mut expr = format!("{:.4}", (kfs.last().unwrap().value * track_vol).clamp(0.0, 2.5));
+            for win in kfs.windows(2).rev() {
+                let t0 = (win[0].time_offset_sec - clip_trim_offset).max(0.0);
+                let t1 = (win[1].time_offset_sec - clip_trim_offset).max(t0 + 0.001);
+                let v0 = (win[0].value * track_vol).clamp(0.0, 2.5);
+                let v1 = (win[1].value * track_vol).clamp(0.0, 2.5);
+                let span = (t1 - t0).max(0.001);
+                expr = format!(
+                    "if(between(t,{t0:.4},{t1:.4}),{v0:.4}+({v1:.4}-{v0:.4})*(t-{t0:.4})/{span:.4},{expr})"
+                );
+            }
+            let first_t = (kfs[0].time_offset_sec - clip_trim_offset).max(0.0);
+            let first_v = (kfs[0].value * track_vol).clamp(0.0, 2.5);
+            expr = format!("if(lt(t,{first_t:.4}),{first_v:.4},{expr})");
+            achain.push(format!("volume='{expr}':eval=frame"));
+        } else if (gain - 1.0).abs() > 0.01 {
             achain.push(format!("volume={gain:.4}"));
         }
 
@@ -3827,6 +3854,23 @@ pub async fn run_export_with_handle(
     let mut staged_req = req.clone();
     staged_req.output_path = temp_out.to_string_lossy().to_string();
 
+    // Flatten any compound clips into offset child clips prior to pre-pass & Smart Render
+    if staged_req.clips.iter().any(|c| c.kind == "compound") {
+        let mut flat = Vec::with_capacity(staged_req.clips.len() + 8);
+        for c in staged_req.clips.drain(..) {
+            if c.kind == "compound" && !c.compound_clips.is_empty() {
+                for mut child in c.compound_clips {
+                    child.start_sec += c.start_sec;
+                    child.duration_sec = child.duration_sec.min((c.start_sec + c.duration_sec - child.start_sec).max(0.05));
+                    flat.push(child);
+                }
+            } else {
+                flat.push(c);
+            }
+        }
+        staged_req.clips = flat;
+    }
+
     let subpixel_map = if req.mode == "lossless" {
         Arc::new(HashMap::new())
     } else {
@@ -3841,13 +3885,36 @@ pub async fn run_export_with_handle(
             &req.codec,
             None,
         );
-        match prepare_subpixel_clips(bins, &req, registry).await {
-            Ok(m) => Arc::new(m),
+        let mut merged = match prepare_subpixel_clips(bins, &staged_req, registry).await {
+            Ok(m) => m,
+            Err(e) => {
+                let _ = tokio::fs::remove_file(&temp_out).await;
+                return Err(e);
+            }
+        };
+        emit_export(
+            app.as_ref(),
+            "running",
+            0.04,
+            0.0,
+            "render3d-prep",
+            None,
+            &req.output_path,
+            &req.codec,
+            None,
+        );
+        match prepare_3d_clips(bins, &staged_req, registry).await {
+            Ok(m3d) => {
+                for (k, v) in m3d {
+                    merged.insert(k, v);
+                }
+            }
             Err(e) => {
                 let _ = tokio::fs::remove_file(&temp_out).await;
                 return Err(e);
             }
         }
+        Arc::new(merged)
     };
 
     let res = match req.mode.as_str() {
@@ -4252,9 +4319,10 @@ fn plan_parallel_chunks_with_keyframes(
     let mut visuals: Vec<&ExportClip> = req
         .clips
         .iter()
-        .filter(|c| matches!(c.kind.as_str(), "video" | "image" | "graphic"))
+        .filter(|c| matches!(c.kind.as_str(), "video" | "image" | "graphic" | "model3d"))
         .filter(|c| {
             c.kind == "graphic"
+                || c.kind == "model3d"
                 || c.media_id
                     .as_ref()
                     .and_then(|id| registry.get(id))
@@ -5524,14 +5592,14 @@ mod tests {
     fn compiles_piecewise_keyframe_expression_and_collapses_static() {
         assert!(compile_keyframe_expr(&[], "t").is_none());
         let constant = vec![
-            ExportKeyframe { time_offset_sec: 0.0, value: 1.0, easing: "linear".into() },
-            ExportKeyframe { time_offset_sec: 2.0, value: 1.0, easing: "linear".into() },
+            ExportKeyframe { time_offset_sec: 0.0, value: 1.0, easing: "linear".into(), bezier: None },
+            ExportKeyframe { time_offset_sec: 2.0, value: 1.0, easing: "linear".into(), bezier: None },
         ];
         assert!(compile_keyframe_expr(&constant, "t").is_none());
 
         let anim = vec![
-            ExportKeyframe { time_offset_sec: 0.0, value: 0.0, easing: "linear".into() },
-            ExportKeyframe { time_offset_sec: 2.0, value: 1.0, easing: "easeOut".into() },
+            ExportKeyframe { time_offset_sec: 0.0, value: 0.0, easing: "linear".into(), bezier: None },
+            ExportKeyframe { time_offset_sec: 2.0, value: 1.0, easing: "easeOut".into(), bezier: None },
         ];
         let expr = compile_keyframe_expr(&anim, "t").unwrap();
         assert!(expr.contains("if(lt(t,2.0000)"));
@@ -5543,6 +5611,7 @@ mod tests {
                 time_offset_sec: i as f64 * 0.1,
                 value: (i as f64 * 0.15).sin(),
                 easing: "linear".into(),
+                bezier: None,
             })
             .collect();
         let tracked_expr = compile_keyframe_expr(&tracked, "t").unwrap();
@@ -5596,6 +5665,8 @@ mod tests {
                 peaks_file: None,
                 sprite_file: None,
                 sprite_meta: None,
+                model_animations: None,
+                model_mesh_count: None,
             },
         );
 
@@ -5621,8 +5692,8 @@ mod tests {
             range_start_sec: None,
             range_end_sec: None,
             tracks: vec![
-                ExportTrack { id: "v1".into(), kind: "video".into(), order: 0, muted: false, solo: false, hidden: false, volume: 1.0, pan: 0.0, auto_silence_drop: false },
-                ExportTrack { id: "t1".into(), kind: "text".into(), order: 1, muted: false, solo: false, hidden: false, volume: 1.0, pan: 0.0, auto_silence_drop: false },
+                ExportTrack { id: "v1".into(), kind: "video".into(), order: 0, muted: false, solo: false, hidden: false, volume: 1.0, pan: 0.0, auto_silence_drop: false, duck_depth_db: None, duck_attack_sec: None, duck_release_sec: None },
+                ExportTrack { id: "t1".into(), kind: "text".into(), order: 1, muted: false, solo: false, hidden: false, volume: 1.0, pan: 0.0, auto_silence_drop: false, duck_depth_db: None, duck_attack_sec: None, duck_release_sec: None },
             ],
             clips: vec![
                 ExportClip {
@@ -5651,6 +5722,12 @@ mod tests {
                     graphic: None,
                     effect: None,
                     effects: vec![],
+                    model3d: None,
+                    speed_ramp: vec![],
+                    audio_reactive: vec![],
+                    subject_matte_path: None,
+                    compound_clips: vec![],
+                    compound_tracks: vec![],
                 },
                 ExportClip {
                     id: "txt1".into(),
@@ -5695,6 +5772,12 @@ mod tests {
                     graphic: None,
                     effect: None,
                     effects: vec![],
+                    model3d: None,
+                    speed_ramp: vec![],
+                    audio_reactive: vec![],
+                    subject_matte_path: None,
+                    compound_clips: vec![],
+                    compound_tracks: vec![],
                 },
             ],
             captions: vec![ExportCaption { id: "cap1".into(), start_sec: 1.0, end_sec: 3.0, text: "Subtitle".into(), words: vec![] }],
@@ -5753,6 +5836,8 @@ mod tests {
                 peaks_file: None,
                 sprite_file: None,
                 sprite_meta: None,
+                model_animations: None,
+                model_mesh_count: None,
             },
         );
 
@@ -5778,6 +5863,9 @@ mod tests {
                 volume: 1.0,
                 pan: 0.0,
                 auto_silence_drop: false,
+                duck_depth_db: None,
+                duck_attack_sec: None,
+                duck_release_sec: None,
             }],
             clips: vec![ExportClip {
                 id: "c1".into(),
@@ -5805,6 +5893,12 @@ mod tests {
                 graphic: None,
                 effect: None,
                 effects: vec![],
+                model3d: None,
+                speed_ramp: vec![],
+                audio_reactive: vec![],
+                subject_matte_path: None,
+                compound_clips: vec![],
+                compound_tracks: vec![],
             }],
             captions: vec![],
             background_fill: "black".into(),
@@ -5826,7 +5920,7 @@ mod tests {
 
         // 2. 1-Frame 256x144 Static Shape Mask uses alphamerge=shortest=1
         let req_mask = base_req(
-            ExportMask { shape: "ellipse".into(), radius: 0.35, feather: 0.08, invert: false },
+            ExportMask { shape: "ellipse".into(), radius: 0.35, feather: 0.08, invert: false, points: vec![], track_offsets: vec![] },
             None,
         );
         let (in2, map2) = prepare_clip_inputs(&req_mask, &reg, true, false);
@@ -5836,7 +5930,7 @@ mod tests {
 
         // 3. Keyframed scale + keyframed rotate + chromakey + rect mask places rotate BEFORE scale=eval=frame
         let mut req_combo = base_req(
-            ExportMask { shape: "rect".into(), radius: 0.42, feather: 0.05, invert: false },
+            ExportMask { shape: "rect".into(), radius: 0.42, feather: 0.05, invert: false, points: vec![], track_offsets: vec![] },
             None,
         );
         req_combo.clips[0].speed = 2.05;
@@ -5848,12 +5942,12 @@ mod tests {
             spill: 0.35,
         };
         req_combo.clips[0].keyframes.scale = vec![
-            ExportKeyframe { time_offset_sec: 0.1, value: 1.56, easing: "easeInOut".into() },
-            ExportKeyframe { time_offset_sec: 0.7, value: 0.31, easing: "easeInOut".into() },
+            ExportKeyframe { time_offset_sec: 0.1, value: 1.56, easing: "easeInOut".into(), bezier: None },
+            ExportKeyframe { time_offset_sec: 0.7, value: 0.31, easing: "easeInOut".into(), bezier: None },
         ];
         req_combo.clips[0].keyframes.rotation = vec![
-            ExportKeyframe { time_offset_sec: 0.1, value: 0.0, easing: "easeInOut".into() },
-            ExportKeyframe { time_offset_sec: 0.7, value: -60.0, easing: "easeInOut".into() },
+            ExportKeyframe { time_offset_sec: 0.1, value: 0.0, easing: "easeInOut".into(), bezier: None },
+            ExportKeyframe { time_offset_sec: 0.7, value: -60.0, easing: "easeInOut".into(), bezier: None },
         ];
         let (in3, map3) = prepare_clip_inputs(&req_combo, &reg, true, false);
         let (g3, _) = compile_filter_complex(&req_combo, &in3, &map3, &reg, false, None);
@@ -5887,8 +5981,8 @@ mod tests {
             duration_sec: 0.16,
         });
         req_short.clips[0].keyframes.scale = vec![
-            ExportKeyframe { time_offset_sec: 0.0, value: 1.04, easing: "linear".into() },
-            ExportKeyframe { time_offset_sec: 0.5, value: 1.32, easing: "easeOut".into() },
+            ExportKeyframe { time_offset_sec: 0.0, value: 1.04, easing: "linear".into(), bezier: None },
+            ExportKeyframe { time_offset_sec: 0.5, value: 1.32, easing: "easeOut".into(), bezier: None },
         ];
         let (g5, _) = compile_filter_complex(&req_short, &in4, &map4, &reg, false, None);
         assert!(g5.contains("gblur=sigma=7"), "multi-track/keyframed 9:16 blur fill missing");
@@ -5932,6 +6026,8 @@ mod tests {
                 peaks_file: None,
                 sprite_file: None,
                 sprite_meta: None,
+                model_animations: None,
+                model_mesh_count: None,
             },
         );
         reg.insert(
@@ -5965,6 +6061,8 @@ mod tests {
                 peaks_file: None,
                 sprite_file: None,
                 sprite_meta: None,
+                model_animations: None,
+                model_mesh_count: None,
             },
         );
         reg.insert(
@@ -5998,6 +6096,8 @@ mod tests {
                 peaks_file: None,
                 sprite_file: None,
                 sprite_meta: None,
+                model_animations: None,
+                model_mesh_count: None,
             },
         );
 
@@ -6030,10 +6130,10 @@ mod tests {
             range_start_sec: None,
             range_end_sec: None,
             tracks: vec![
-                ExportTrack { id: "v1".into(), kind: "video".into(), order: 0, muted: false, solo: false, hidden: false, volume: 1.0, pan: 0.0, auto_silence_drop: false },
-                ExportTrack { id: "v2".into(), kind: "video".into(), order: 1, muted: false, solo: false, hidden: false, volume: 1.0, pan: 0.0, auto_silence_drop: false },
-                ExportTrack { id: "a1".into(), kind: "audio".into(), order: -1, muted: false, solo: false, hidden: false, volume: 0.4, pan: 0.0, auto_silence_drop: true },
-                ExportTrack { id: "a2".into(), kind: "audio".into(), order: -2, muted: false, solo: false, hidden: false, volume: 1.0, pan: 0.0, auto_silence_drop: false },
+                ExportTrack { id: "v1".into(), kind: "video".into(), order: 0, muted: false, solo: false, hidden: false, volume: 1.0, pan: 0.0, auto_silence_drop: false, duck_depth_db: None, duck_attack_sec: None, duck_release_sec: None },
+                ExportTrack { id: "v2".into(), kind: "video".into(), order: 1, muted: false, solo: false, hidden: false, volume: 1.0, pan: 0.0, auto_silence_drop: false, duck_depth_db: None, duck_attack_sec: None, duck_release_sec: None },
+                ExportTrack { id: "a1".into(), kind: "audio".into(), order: -1, muted: false, solo: false, hidden: false, volume: 0.4, pan: 0.0, auto_silence_drop: true, duck_depth_db: None, duck_attack_sec: None, duck_release_sec: None },
+                ExportTrack { id: "a2".into(), kind: "audio".into(), order: -2, muted: false, solo: false, hidden: false, volume: 1.0, pan: 0.0, auto_silence_drop: false, duck_depth_db: None, duck_attack_sec: None, duck_release_sec: None },
             ],
             clips: vec![
                 ExportClip {
@@ -6053,8 +6153,8 @@ mod tests {
                     color: ExportColorGrade::default(),
                     keyframes: ExportKeyframes {
                         scale: vec![
-                            ExportKeyframe { time_offset_sec: 0.0, value: 1.0, easing: "linear".into() },
-                            ExportKeyframe { time_offset_sec: 0.3, value: 1.35, easing: "easeOutBack".into() },
+                            ExportKeyframe { time_offset_sec: 0.0, value: 1.0, easing: "linear".into(), bezier: None },
+                            ExportKeyframe { time_offset_sec: 0.3, value: 1.35, easing: "easeOutBack".into(), bezier: None },
                         ],
                         ..Default::default()
                     },
@@ -6068,6 +6168,12 @@ mod tests {
                     graphic: None,
                     effect: None,
                     effects: vec![],
+                    model3d: None,
+                    speed_ramp: vec![],
+                    audio_reactive: vec![],
+                    subject_matte_path: None,
+                    compound_clips: vec![],
+                    compound_tracks: vec![],
                 },
                 ExportClip {
                     id: "game1".into(),
@@ -6095,6 +6201,12 @@ mod tests {
                     graphic: None,
                     effect: None,
                     effects: vec![],
+                    model3d: None,
+                    speed_ramp: vec![],
+                    audio_reactive: vec![],
+                    subject_matte_path: None,
+                    compound_clips: vec![],
+                    compound_tracks: vec![],
                 },
                 ExportClip {
                     id: "bgm1".into(),
@@ -6122,6 +6234,12 @@ mod tests {
                     graphic: None,
                     effect: None,
                     effects: vec![],
+                    model3d: None,
+                    speed_ramp: vec![],
+                    audio_reactive: vec![],
+                    subject_matte_path: None,
+                    compound_clips: vec![],
+                    compound_tracks: vec![],
                 },
                 ExportClip {
                     id: "sfx_boom".into(),
@@ -6149,6 +6267,12 @@ mod tests {
                     graphic: None,
                     effect: None,
                     effects: vec![],
+                    model3d: None,
+                    speed_ramp: vec![],
+                    audio_reactive: vec![],
+                    subject_matte_path: None,
+                    compound_clips: vec![],
+                    compound_tracks: vec![],
                 },
             ],
             captions: vec![],
@@ -6218,6 +6342,8 @@ mod tests {
                 peaks_file: None,
                 sprite_file: None,
                 sprite_meta: None,
+                model_animations: None,
+                model_mesh_count: None,
             },
         );
         reg.insert(
@@ -6251,6 +6377,8 @@ mod tests {
                 peaks_file: None,
                 sprite_file: None,
                 sprite_meta: None,
+                model_animations: None,
+                model_mesh_count: None,
             },
         );
 
@@ -6267,9 +6395,9 @@ mod tests {
             range_start_sec: None,
             range_end_sec: None,
             tracks: vec![
-                ExportTrack { id: "v1".into(), kind: "video".into(), order: 0, muted: false, solo: false, hidden: false, volume: 1.0, pan: 0.0, auto_silence_drop: false },
-                ExportTrack { id: "FX1".into(), kind: "fx".into(), order: 1, muted: false, solo: false, hidden: false, volume: 1.0, pan: 0.0, auto_silence_drop: false },
-                ExportTrack { id: "v2".into(), kind: "video".into(), order: 2, muted: false, solo: false, hidden: false, volume: 1.0, pan: 0.0, auto_silence_drop: false },
+                ExportTrack { id: "v1".into(), kind: "video".into(), order: 0, muted: false, solo: false, hidden: false, volume: 1.0, pan: 0.0, auto_silence_drop: false, duck_depth_db: None, duck_attack_sec: None, duck_release_sec: None },
+                ExportTrack { id: "FX1".into(), kind: "fx".into(), order: 1, muted: false, solo: false, hidden: false, volume: 1.0, pan: 0.0, auto_silence_drop: false, duck_depth_db: None, duck_attack_sec: None, duck_release_sec: None },
+                ExportTrack { id: "v2".into(), kind: "video".into(), order: 2, muted: false, solo: false, hidden: false, volume: 1.0, pan: 0.0, auto_silence_drop: false, duck_depth_db: None, duck_attack_sec: None, duck_release_sec: None },
             ],
             clips: vec![
                 ExportClip {
@@ -6298,6 +6426,12 @@ mod tests {
                     graphic: None,
                     effect: None,
                     effects: vec![],
+                    model3d: None,
+                    speed_ramp: vec![],
+                    audio_reactive: vec![],
+                    subject_matte_path: None,
+                    compound_clips: vec![],
+                    compound_tracks: vec![],
                 },
                 ExportClip {
                     id: "fx_hook".into(),
@@ -6332,6 +6466,12 @@ mod tests {
                         scope: None,
                     }),
                     effects: vec![],
+                    model3d: None,
+                    speed_ramp: vec![],
+                    audio_reactive: vec![],
+                    subject_matte_path: None,
+                    compound_clips: vec![],
+                    compound_tracks: vec![],
                 },
                 ExportClip {
                     id: "c_hud".into(),
@@ -6359,6 +6499,12 @@ mod tests {
                     graphic: None,
                     effect: None,
                     effects: vec![],
+                    model3d: None,
+                    speed_ramp: vec![],
+                    audio_reactive: vec![],
+                    subject_matte_path: None,
+                    compound_clips: vec![],
+                    compound_tracks: vec![],
                 },
             ],
             captions: vec![],
@@ -6410,6 +6556,8 @@ mod tests {
             peaks_file: None,
             sprite_file: None,
             sprite_meta: None,
+            model_animations: None,
+            model_mesh_count: None,
         };
 
         let mut reg = HashMap::new();
@@ -6431,8 +6579,8 @@ mod tests {
             range_start_sec: None,
             range_end_sec: None,
             tracks: vec![
-                ExportTrack { id: "v1".into(), kind: "video".into(), order: 0, muted: false, solo: false, hidden: false, volume: 1.0, pan: 0.0, auto_silence_drop: false },
-                ExportTrack { id: "v2".into(), kind: "video".into(), order: 1, muted: false, solo: false, hidden: false, volume: 1.0, pan: 0.0, auto_silence_drop: false },
+                ExportTrack { id: "v1".into(), kind: "video".into(), order: 0, muted: false, solo: false, hidden: false, volume: 1.0, pan: 0.0, auto_silence_drop: false, duck_depth_db: None, duck_attack_sec: None, duck_release_sec: None },
+                ExportTrack { id: "v2".into(), kind: "video".into(), order: 1, muted: false, solo: false, hidden: false, volume: 1.0, pan: 0.0, auto_silence_drop: false, duck_depth_db: None, duck_attack_sec: None, duck_release_sec: None },
             ],
             clips: vec![
                 ExportClip {
@@ -6461,6 +6609,12 @@ mod tests {
                     graphic: None,
                     effect: None,
                     effects: vec![],
+                    model3d: None,
+                    speed_ramp: vec![],
+                    audio_reactive: vec![],
+                    subject_matte_path: None,
+                    compound_clips: vec![],
+                    compound_tracks: vec![],
                 },
             ],
             captions: vec![],
@@ -6493,8 +6647,8 @@ mod tests {
             range_start_sec: None,
             range_end_sec: None,
             tracks: vec![
-                ExportTrack { id: "v1".into(), kind: "video".into(), order: 0, muted: false, solo: false, hidden: false, volume: 1.0, pan: 0.0, auto_silence_drop: false },
-                ExportTrack { id: "v2".into(), kind: "video".into(), order: 1, muted: false, solo: false, hidden: false, volume: 1.0, pan: 0.0, auto_silence_drop: false },
+                ExportTrack { id: "v1".into(), kind: "video".into(), order: 0, muted: false, solo: false, hidden: false, volume: 1.0, pan: 0.0, auto_silence_drop: false, duck_depth_db: None, duck_attack_sec: None, duck_release_sec: None },
+                ExportTrack { id: "v2".into(), kind: "video".into(), order: 1, muted: false, solo: false, hidden: false, volume: 1.0, pan: 0.0, auto_silence_drop: false, duck_depth_db: None, duck_attack_sec: None, duck_release_sec: None },
             ],
             clips: vec![
                 ExportClip {
@@ -6523,6 +6677,12 @@ mod tests {
                     graphic: None,
                     effect: None,
                     effects: vec![],
+                    model3d: None,
+                    speed_ramp: vec![],
+                    audio_reactive: vec![],
+                    subject_matte_path: None,
+                    compound_clips: vec![],
+                    compound_tracks: vec![],
                 },
                 ExportClip {
                     id: "c_p1".into(),
@@ -6550,6 +6710,12 @@ mod tests {
                     graphic: None,
                     effect: None,
                     effects: vec![],
+                    model3d: None,
+                    speed_ramp: vec![],
+                    audio_reactive: vec![],
+                    subject_matte_path: None,
+                    compound_clips: vec![],
+                    compound_tracks: vec![],
                 },
                 ExportClip {
                     id: "c_p2".into(),
@@ -6577,6 +6743,12 @@ mod tests {
                     graphic: None,
                     effect: None,
                     effects: vec![],
+                    model3d: None,
+                    speed_ramp: vec![],
+                    audio_reactive: vec![],
+                    subject_matte_path: None,
+                    compound_clips: vec![],
+                    compound_tracks: vec![],
                 },
             ],
             captions: vec![],

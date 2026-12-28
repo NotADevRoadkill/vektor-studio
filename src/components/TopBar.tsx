@@ -8,6 +8,7 @@ import {
   HelpCircle,
   Save,
   Share2,
+  Sparkles,
   Trash2,
   Zap,
 } from 'lucide-react';
@@ -18,6 +19,7 @@ import {
   loadProjectFile,
   pickProjectOpenPath,
   registerProjectMedia,
+  trackClipMotion,
 } from '../lib/tauriBridge';
 import { guardUnsavedChanges, saveCurrentProject } from '../lib/projectGuard';
 import { ASPECT_PRESETS, formatBytes } from '../lib/formatters';
@@ -45,7 +47,63 @@ export const TopBar: React.FC = () => {
   const showToast = useEditorStore((s) => s.showToast);
 
   const [hudOpen, setHudOpen] = useState(false);
+  const [reframing, setReframing] = useState(false);
   const isDirty = revision !== lastSavedRevision;
+
+  const handleAutoReframe916 = async () => {
+    const st = useEditorStore.getState();
+    const v1Clips = st.clips.filter((c) => c.trackId === 'v1' && c.kind === 'video' && c.mediaId);
+    setSequenceFormat(1080, 1920);
+    if (v1Clips.length === 0) {
+      showToast('Switched to 9:16 (1080×1920)');
+      return;
+    }
+    setReframing(true);
+    showToast(`Auto-Reframing ${v1Clips.length} clip(s) to 9:16...`);
+    let tracked = 0;
+    try {
+      for (const clip of v1Clips) {
+        const asset = st.media.find((m) => m.id === clip.mediaId);
+        if (!asset || asset.width <= asset.height) continue;
+        // Fill 9:16 vertical frame with 16:9 clip: scale = (16/9) / (9/16) = 3.16x -> cover nicely
+        const coverScale = Number(
+          Math.max(1.0, (asset.width / Math.max(1, asset.height)) / (9 / 16)).toFixed(3)
+        );
+        st.updateClipTransform(clip.id, { scale: coverScale }, true);
+        try {
+          const res = await trackClipMotion({
+            mediaPath: asset.path,
+            startSec: clip.sourceInSec,
+            durationSec: Math.min(clip.durationSec * (clip.speed || 1), 60),
+            mode: 'face',
+            sampleFps: 8,
+            maxHeight: 360,
+            smoothing: 'high',
+            rdpEpsilon: 0.02,
+          });
+          if (res.ok && res.samples.length >= 2) {
+            const kfsX = res.samples.map((sm, idx) => ({
+              id: `rfx_${clip.id}_${idx}`,
+              timeOffsetSec: Math.max(0, Math.min(clip.durationSec, sm.t / Math.max(0.05, clip.speed || 1))),
+              value: Math.max(-1.05, Math.min(1.05, (0.5 - sm.x) * coverScale * 0.95)),
+              easing: 'easeInOut' as const,
+            }));
+            st.applyMotionTrackKeyframes(clip.id, kfsX, []);
+            tracked++;
+          }
+        } catch {
+          // Face tracker optional; coverScale framing still applied!
+        }
+      }
+      showToast(
+        tracked > 0
+          ? `Auto-Reframed 9:16 (${tracked} face-tracked)`
+          : 'Auto-Reframed 9:16 (center fill)'
+      );
+    } finally {
+      setReframing(false);
+    }
+  };
 
   const handleNew = async () => {
     const ok = await guardUnsavedChanges('starting a new project');
@@ -149,6 +207,15 @@ export const TopBar: React.FC = () => {
           title="Blurred background fill for 9:16 Shorts"
         >
           Blur BG
+        </button>
+        <button
+          className="icon-btn"
+          style={{ height: 24, padding: '0 7px', fontSize: 10.5, color: '#FACC15' }}
+          disabled={reframing}
+          onClick={() => void handleAutoReframe916()}
+          title="Auto-Reframe 16:9 → 9:16 with Face Tracking"
+        >
+          <Sparkles size={11} /> {reframing ? 'Reframing...' : 'Auto 9:16'}
         </button>
 
         <span style={{ fontSize: 10.5, color: 'var(--text-muted)', fontWeight: 600, marginLeft: 4 }}>

@@ -11,7 +11,9 @@ use crate::export::{
     analyze_lossless_eligibility, run_export, ExportController, ExportRequest, LosslessEligibility,
 };
 use crate::ffmpeg::{probe_media, FfmpegBinaries, HardwareCapabilities, MediaInfo};
-use crate::media::assets::{extract_filmstrip_sprite, extract_waveform_peaks};
+use crate::media::assets::{
+    compute_vkpk_audio_sync, extract_filmstrip_sprite, extract_waveform_peaks, read_vkpk_file,
+};
 use crate::media::cache::{CacheManager, CacheStats};
 use crate::media::proxy::{ProxyJob, ProxyQueue};
 use crate::media::server::start_media_server;
@@ -937,6 +939,476 @@ fn runtime_info_path() -> PathBuf {
     std::env::temp_dir().join("vektor_runtime.json")
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AudioSyncResult {
+    pub offset_sec: f64,
+    pub confidence: f64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SilenceSpan {
+    pub start_sec: f64,
+    pub end_sec: f64,
+    pub duration_sec: f64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SegmentSubjectResult {
+    pub ok: bool,
+    pub matte_path: String,
+    pub cache_filename: String,
+    pub mode: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SeparateStemsResult {
+    pub ok: bool,
+    pub mode: String,
+    pub vocals_path: String,
+    pub other_path: String,
+}
+
+fn decode_base64_bytes(b64: &str) -> VektorResult<Vec<u8>> {
+    let mut out = Vec::with_capacity(b64.len() * 3 / 4);
+    let mut buf: u32 = 0;
+    let mut bits: u32 = 0;
+    for byte in b64.bytes() {
+        let val = match byte {
+            b'A'..=b'Z' => byte - b'A',
+            b'a'..=b'z' => byte - b'a' + 26,
+            b'0'..=b'9' => byte - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            b'=' | b'\r' | b'\n' | b' ' | b'\t' => continue,
+            _ => return Err(VektorError::InvalidInput("Invalid base64 image payload".into())),
+        };
+        buf = (buf << 6) | (val as u32);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xFF) as u8);
+        }
+    }
+    Ok(out)
+}
+
+#[tauri::command]
+async fn save_still_image(path: String, data_url: String) -> VektorResult<()> {
+    let validated = security::validate_ipc_path(
+        &path,
+        false,
+        security::IMAGE_OUTPUT_EXTENSIONS,
+        "save_still_image",
+    )?;
+    let b64 = data_url
+        .split_once(',')
+        .map(|(_, rest)| rest)
+        .unwrap_or(&data_url);
+    let bytes = decode_base64_bytes(b64)?;
+    if bytes.len() < 32 {
+        return Err(VektorError::InvalidInput("Empty still frame payload".into()));
+    }
+    if let Some(parent) = validated.parent() {
+        tokio::fs::create_dir_all(parent).await?;
+    }
+    tokio::fs::write(&validated, &bytes).await?;
+    Ok(())
+}
+
+#[tauri::command]
+async fn sync_clips_by_audio(
+    state: State<'_, AppState>,
+    reference_media_id: String,
+    target_media_id: String,
+) -> VektorResult<AudioSyncResult> {
+    let (ref_info, tgt_info) = {
+        let reg = state.media_registry.read();
+        (
+            reg.get(&reference_media_id).cloned(),
+            reg.get(&target_media_id).cloned(),
+        )
+    };
+    let ref_info = ref_info.ok_or_else(|| VektorError::InvalidInput("Reference media not found".into()))?;
+    let tgt_info = tgt_info.ok_or_else(|| VektorError::InvalidInput("Target media not found".into()))?;
+
+    let bins = state
+        .ffmpeg
+        .as_ref()
+        .as_ref()
+        .ok_or_else(|| VektorError::FfmpegNotFound("FFmpeg not found".into()))?
+        .clone();
+
+    let ref_peaks_path = state.cache.peaks_path(&ref_info.content_hash);
+    if !CacheManager::ensure_valid_file(&ref_peaks_path) {
+        extract_waveform_peaks(&bins, PathBuf::from(&ref_info.path).as_path(), &ref_info.content_hash, &state.cache).await?;
+    }
+    let tgt_peaks_path = state.cache.peaks_path(&tgt_info.content_hash);
+    if !CacheManager::ensure_valid_file(&tgt_peaks_path) {
+        extract_waveform_peaks(&bins, PathBuf::from(&tgt_info.path).as_path(), &tgt_info.content_hash, &state.cache).await?;
+    }
+
+    let (offset_sec, confidence) = tokio::task::spawn_blocking(move || {
+        let Some((bps_r, rp)) = read_vkpk_file(&ref_peaks_path) else {
+            return (0.0, 0.0);
+        };
+        let Some((_, tp)) = read_vkpk_file(&tgt_peaks_path) else {
+            return (0.0, 0.0);
+        };
+        compute_vkpk_audio_sync(&rp, &tp, bps_r, 60.0)
+    })
+    .await
+    .map_err(|e| VektorError::Internal(e.to_string()))?;
+
+    Ok(AudioSyncResult {
+        offset_sec,
+        confidence,
+    })
+}
+
+#[tauri::command]
+async fn detect_audio_silences(
+    state: State<'_, AppState>,
+    media_path: String,
+    noise_db: Option<f64>,
+    min_duration_sec: Option<f64>,
+) -> VektorResult<Vec<SilenceSpan>> {
+    let validated = security::validate_ipc_path(
+        &media_path,
+        true,
+        security::MEDIA_EXTENSIONS,
+        "detect_audio_silences",
+    )?;
+    let bins = state
+        .ffmpeg
+        .as_ref()
+        .as_ref()
+        .ok_or_else(|| VektorError::FfmpegNotFound("FFmpeg not found".into()))?;
+
+    let db = noise_db.unwrap_or(-32.0).clamp(-60.0, -10.0);
+    let min_d = min_duration_sec.unwrap_or(0.45).clamp(0.15, 10.0);
+    let out = crate::ffmpeg::locator::silent_tokio_command(&bins.ffmpeg, false)
+        .args(["-hide_banner", "-nostdin", "-i"])
+        .arg(&validated)
+        .args([
+            "-vn",
+            "-af",
+            &format!("silencedetect=noise={db:.1}dB:d={min_d:.3}"),
+            "-f",
+            "null",
+            "-",
+        ])
+        .output()
+        .await?;
+
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let mut spans = Vec::new();
+    let mut cur_start: Option<f64> = None;
+    for line in stderr.lines() {
+        if let Some(pos) = line.find("silence_start:") {
+            if let Ok(v) = line[pos + 14..].split_whitespace().next().unwrap_or("").parse::<f64>() {
+                cur_start = Some(v);
+            }
+        } else if let Some(pos) = line.find("silence_end:") {
+            let rest = &line[pos + 12..];
+            if let Ok(end_v) = rest.split_whitespace().next().unwrap_or("").parse::<f64>() {
+                if let Some(st) = cur_start.take() {
+                    if end_v > st {
+                        spans.push(SilenceSpan {
+                            start_sec: st,
+                            end_sec: end_v,
+                            duration_sec: end_v - st,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    Ok(spans)
+}
+
+fn presets_dir() -> PathBuf {
+    #[cfg(windows)]
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        return PathBuf::from(local).join("com.vektor.studio").join("presets");
+    }
+    std::env::temp_dir().join("vektor_presets")
+}
+
+#[tauri::command]
+async fn list_motion_presets() -> VektorResult<Vec<serde_json::Value>> {
+    let dir = presets_dir();
+    if !dir.is_dir() {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(&dir) {
+        for ent in entries.flatten() {
+            let p = ent.path();
+            if p.extension().and_then(|e| e.to_str()) == Some("json") {
+                if let Ok(raw) = std::fs::read_to_string(&p) {
+                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
+                        out.push(v);
+                    }
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+#[tauri::command]
+async fn save_motion_preset(preset: serde_json::Value) -> VektorResult<()> {
+    let id = preset
+        .get("id")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| VektorError::InvalidInput("Preset missing id".into()))?;
+    let safe_id: String = id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .take(64)
+        .collect();
+    if safe_id.is_empty() {
+        return Err(VektorError::InvalidInput("Invalid preset id".into()));
+    }
+    let dir = presets_dir();
+    tokio::fs::create_dir_all(&dir).await?;
+    let dest = dir.join(format!("{safe_id}.json"));
+    tokio::fs::write(&dest, serde_json::to_string_pretty(&preset)?).await?;
+    Ok(())
+}
+
+#[tauri::command]
+async fn delete_motion_preset(id: String) -> VektorResult<()> {
+    let safe_id: String = id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .take(64)
+        .collect();
+    let dest = presets_dir().join(format!("{safe_id}.json"));
+    if dest.is_file() {
+        let _ = tokio::fs::remove_file(&dest).await;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn segment_clip_subject(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    media_path: String,
+    start_sec: f64,
+    duration_sec: f64,
+    threshold: Option<f64>,
+) -> VektorResult<SegmentSubjectResult> {
+    let validated = security::validate_ipc_path(
+        &media_path,
+        true,
+        security::MEDIA_EXTENSIONS,
+        "segment_clip_subject",
+    )?;
+    let bins = state
+        .ffmpeg
+        .as_ref()
+        .as_ref()
+        .ok_or_else(|| VektorError::FfmpegNotFound("FFmpeg not found".into()))?;
+    let caps = discover_tracking_tools(app.path().resource_dir().ok());
+    let py = caps.python_path.ok_or_else(|| {
+        VektorError::InvalidInput(
+            "AI Subject Cutout requires tools/.venv-track (run scripts/setup-tracking-tools.ps1)".into(),
+        )
+    })?;
+    let script = caps
+        .script_path
+        .map(|s| PathBuf::from(s).with_file_name("segment_subject.py"))
+        .filter(|p| p.is_file())
+        .ok_or_else(|| VektorError::InvalidInput("tools/segment_subject.py not found".into()))?;
+
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(validated.to_string_lossy().as_bytes());
+    h.update(format!("|{start_sec:.3}|{duration_sec:.3}|{:.3}", threshold.unwrap_or(0.45)).as_bytes());
+    let hash = format!("{:x}", h.finalize())[..16].to_string();
+    let filename = format!("matte_{hash}.mp4");
+    let out_path = state.cache.root.join("mattes").join(&filename);
+    if let Some(p) = out_path.parent() {
+        tokio::fs::create_dir_all(p).await?;
+    }
+
+    if CacheManager::ensure_valid_file(&out_path) {
+        return Ok(SegmentSubjectResult {
+            ok: true,
+            matte_path: out_path.to_string_lossy().to_string(),
+            cache_filename: filename,
+            mode: "cached".to_string(),
+        });
+    }
+
+    let out = crate::ffmpeg::locator::silent_tokio_command(&PathBuf::from(py), true)
+        .arg(&script)
+        .args(["--input"])
+        .arg(&validated)
+        .args(["--output"])
+        .arg(&out_path)
+        .args(["--ffmpeg"])
+        .arg(&bins.ffmpeg)
+        .args([
+            "--start",
+            &format!("{:.4}", start_sec.max(0.0)),
+            "--duration",
+            &format!("{:.4}", duration_sec.clamp(0.1, 120.0)),
+            "--threshold",
+            &format!("{:.3}", threshold.unwrap_or(0.45)),
+        ])
+        .output()
+        .await?;
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let last_json = stdout
+        .lines()
+        .rev()
+        .find(|l| l.trim().starts_with('{'))
+        .and_then(|l| serde_json::from_str::<serde_json::Value>(l).ok());
+
+    if !out.status.success() || !out_path.is_file() {
+        let err = last_json
+            .as_ref()
+            .and_then(|v| v.get("error").and_then(|e| e.as_str()))
+            .unwrap_or("Subject segmentation failed");
+        return Err(VektorError::ExportFailed(err.to_string()));
+    }
+
+    let mode = last_json
+        .as_ref()
+        .and_then(|v| v.get("mode").and_then(|m| m.as_str()))
+        .unwrap_or("mediapipe")
+        .to_string();
+
+    Ok(SegmentSubjectResult {
+        ok: true,
+        matte_path: out_path.to_string_lossy().to_string(),
+        cache_filename: filename,
+        mode,
+    })
+}
+
+#[tauri::command]
+async fn separate_audio_stems(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    media_path: String,
+) -> VektorResult<SeparateStemsResult> {
+    let validated = security::validate_ipc_path(
+        &media_path,
+        true,
+        security::MEDIA_EXTENSIONS,
+        "separate_audio_stems",
+    )?;
+    let bins = state
+        .ffmpeg
+        .as_ref()
+        .as_ref()
+        .ok_or_else(|| VektorError::FfmpegNotFound("FFmpeg not found".into()))?;
+    let stem_dir = state.cache.root.join("stems");
+    tokio::fs::create_dir_all(&stem_dir).await?;
+
+    let caps = discover_tracking_tools(app.path().resource_dir().ok());
+    let script = caps
+        .script_path
+        .map(|s| PathBuf::from(s).with_file_name("separate_stems.py"))
+        .filter(|p| p.is_file());
+
+    if let (Some(py), Some(sc)) = (caps.python_path, script) {
+        let out = crate::ffmpeg::locator::silent_tokio_command(&PathBuf::from(py), true)
+            .arg(&sc)
+            .args(["--input"])
+            .arg(&validated)
+            .args(["--out-dir"])
+            .arg(&stem_dir)
+            .args(["--ffmpeg"])
+            .arg(&bins.ffmpeg)
+            .output()
+            .await?;
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        if let Some(val) = stdout
+            .lines()
+            .rev()
+            .find(|l| l.trim().starts_with('{'))
+            .and_then(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        {
+            if val.get("ok").and_then(|v| v.as_bool()) == Some(true) {
+                return Ok(SeparateStemsResult {
+                    ok: true,
+                    mode: val
+                        .get("mode")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("ffmpeg-midside")
+                        .to_string(),
+                    vocals_path: val
+                        .get("vocalsPath")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                    other_path: val
+                        .get("otherPath")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                });
+            }
+        }
+    }
+
+    // Zero-Python direct FFmpeg mid-side vocal/accompaniment separation fallback!
+    let stem = validated
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("audio");
+    let vocals_path = stem_dir.join(format!("{stem}_vocals.wav"));
+    let other_path = stem_dir.join(format!("{stem}_accompaniment.wav"));
+
+    let st1 = crate::ffmpeg::locator::silent_tokio_command(&bins.ffmpeg, true)
+        .args(["-y", "-hide_banner", "-loglevel", "error", "-i"])
+        .arg(&validated)
+        .args([
+            "-vn",
+            "-af",
+            "pan=stereo|c0=0.5*c0+0.5*c1|c1=0.5*c0+0.5*c1,highpass=f=140,lowpass=f=4800,equalizer=f=300:t=q:w=1.2:g=-2.5,equalizer=f=2800:t=q:w=1.3:g=3.5",
+            "-c:a",
+            "pcm_s16le",
+        ])
+        .arg(&vocals_path)
+        .status()
+        .await?;
+    let st2 = crate::ffmpeg::locator::silent_tokio_command(&bins.ffmpeg, true)
+        .args(["-y", "-hide_banner", "-loglevel", "error", "-i"])
+        .arg(&validated)
+        .args([
+            "-vn",
+            "-af",
+            "pan=stereo|c0=c0-0.65*c1|c1=c1-0.65*c0,equalizer=f=2200:t=q:w=1.4:g=-5.0",
+            "-c:a",
+            "pcm_s16le",
+        ])
+        .arg(&other_path)
+        .status()
+        .await?;
+
+    if !st1.success() || !st2.success() {
+        return Err(VektorError::ExportFailed("FFmpeg stem separation failed".into()));
+    }
+
+    Ok(SeparateStemsResult {
+        ok: true,
+        mode: "ffmpeg-midside".to_string(),
+        vocals_path: vocals_path.to_string_lossy().to_string(),
+        other_path: other_path.to_string_lossy().to_string(),
+    })
+}
+
 /// If Vektor is already running and the user double-clicked a `.vektor` file,
 /// forward the file path to the live instance over localhost and return `true`.
 fn try_forward_to_running_instance(project_path: &str) -> bool {
@@ -1088,6 +1560,14 @@ pub fn run() {
             reveal_in_explorer,
             check_tracking_available,
             track_clip_motion,
+            save_still_image,
+            sync_clips_by_audio,
+            detect_audio_silences,
+            list_motion_presets,
+            save_motion_preset,
+            delete_motion_preset,
+            segment_clip_subject,
+            separate_audio_stems,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Vektor");

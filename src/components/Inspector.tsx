@@ -1,16 +1,21 @@
-import React, { useMemo } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   Activity,
   AlignCenter,
   AlignLeft,
   AlignRight,
   Bold,
+  Box,
   Diamond,
   FolderOpen,
   Italic,
+  Layers,
   Play,
   RotateCcw,
+  Save,
   Scissors,
+  Sparkles,
+  Wand2,
   X,
 } from 'lucide-react';
 import {
@@ -22,7 +27,16 @@ import { ColorWheel } from './ColorWheel';
 import { ColorScopes } from './ColorScopes';
 import { MotionTrackSection } from './MotionTrackSection';
 import { parseCubeLutText, setCachedCubeLut } from '../lib/cubeLut';
-import { pickCubeLutFile, readTextFile } from '../lib/tauriBridge';
+import {
+  deleteMotionPreset,
+  importMediaFiles,
+  listMotionPresets,
+  pickCubeLutFile,
+  readTextFile,
+  saveMotionPreset,
+  segmentClipSubject,
+  separateAudioStems,
+} from '../lib/tauriBridge';
 import {
   CURATED_STUDIO_FONTS,
   LUT_PRESETS,
@@ -34,10 +48,14 @@ import {
   defaultChromaKey,
   defaultColorGrade,
   defaultMask,
+  defaultModel3DConfig,
   defaultTransform,
+  type AudioReactiveTarget,
   type BlendMode,
   type KeyframableProperty,
+  type LightPreset3D,
   type MaskShape,
+  type MotionPreset,
   type ShakeMode,
   type TextAnimationKind,
   type TransitionKind,
@@ -75,6 +93,17 @@ export const Inspector: React.FC = () => {
   }, [systemFonts]);
 
   const updateClipTransform = useEditorStore((s) => s.updateClipTransform);
+  const updateClipModel3D = useEditorStore((s) => s.updateClipModel3D);
+  const setClipAudioReactive = useEditorStore((s) => s.setClipAudioReactive);
+  const setClipSubjectMatte = useEditorStore((s) => s.setClipSubjectMatte);
+  const applyMotionPresetToClip = useEditorStore((s) => s.applyMotionPresetToClip);
+  const setCurveEditorOpen = useEditorStore((s) => s.setCurveEditorOpen);
+  const maskEditActive = useEditorStore((s) => s.maskEditActive);
+  const setMaskEditActive = useEditorStore((s) => s.setMaskEditActive);
+  const media = useEditorStore((s) => s.media);
+  const tracks = useEditorStore((s) => s.tracks);
+  const addMediaAssets = useEditorStore((s) => s.addMediaAssets);
+  const updateTrack = useEditorStore((s) => s.updateTrack);
   const updateClipKenBurns = useEditorStore((s) => s.updateClipKenBurns);
   const updateClipColor = useEditorStore((s) => s.updateClipColor);
   const updateClipChromaKey = useEditorStore((s) => s.updateClipChromaKey);
@@ -91,6 +120,17 @@ export const Inspector: React.FC = () => {
   const toggleKeyframe = useEditorStore((s) => s.toggleKeyframe);
   const beginBatchEdit = useEditorStore((s) => s.beginBatchEdit);
   const endBatchEdit = useEditorStore((s) => s.endBatchEdit);
+
+  const [presets, setPresets] = useState<MotionPreset[]>([]);
+  const [cutoutBusy, setCutoutBusy] = useState(false);
+  const [stemBusy, setStemBusy] = useState(false);
+
+  useEffect(() => {
+    void listMotionPresets().then(setPresets).catch(() => {});
+  }, []);
+
+  const clipAsset = clip?.mediaId ? media.find((m) => m.id === clip.mediaId) ?? null : null;
+  const clipTrack = clip ? tracks.find((t) => t.id === clip.trackId) ?? null : null;
 
   const localT = clip ? Math.max(0, Math.min(clip.durationSec, currentTimeSec - clip.startSec)) : 0;
 
@@ -253,6 +293,304 @@ export const Inspector: React.FC = () => {
                         <option value="smooth">Smooth Sway</option>
                         <option value="impact-burst">Impact Burst (150ms Jolt)</option>
                       </select>
+                    </div>
+                  )}
+                </div>
+
+                {/* 2.5D / 3D Perspective & Shutter-Angle Motion Blur */}
+                <div className="inspector-section">
+                  <div className="section-title">
+                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                      <Box size={12} color="#22D3EE" /> 3D Space & Motion Blur
+                    </span>
+                    <div style={{ display: 'flex', gap: 4 }}>
+                      <button
+                        className="chip-btn"
+                        style={{ fontSize: 10, padding: '1px 6px' }}
+                        onClick={() => setCurveEditorOpen(true, 'speedRamp')}
+                        title="Open Bezier Curve & Speed Ramp Editor"
+                      >
+                        <Activity size={10} /> Curves
+                      </button>
+                      <button
+                        className="icon-btn square"
+                        style={{ width: 20, height: 20 }}
+                        onClick={() =>
+                          updateClipTransform(
+                            clip.id,
+                            { z: 0, rotX: 0, rotY: 0, perspectiveFov: 45, backfaceCull: false, motionBlur: 0 },
+                            true
+                          )
+                        }
+                        title="Reset 3D Perspective"
+                      >
+                        <RotateCcw size={11} />
+                      </button>
+                    </div>
+                  </div>
+                  <div style={{ display: 'flex', gap: 4, marginBottom: 4 }}>
+                    {(
+                      [
+                        ['Flat', { z: 0, rotX: 0, rotY: 0 }],
+                        ['Card L', { z: -0.1, rotX: 4, rotY: 28 }],
+                        ['Card R', { z: -0.1, rotX: 4, rotY: -28 }],
+                        ['Tilt Up', { z: -0.12, rotX: -24, rotY: 0 }],
+                      ] as const
+                    ).map(([lbl, vals]) => (
+                      <button
+                        key={lbl}
+                        className="btn-secondary"
+                        style={{ flex: 1, height: 22, fontSize: 10, padding: '0 4px' }}
+                        onClick={() => updateClipTransform(clip.id, vals, true)}
+                      >
+                        {lbl}
+                      </button>
+                    ))}
+                  </div>
+                  {(
+                    [
+                      ['z', 'Depth Z', -1.5, 1.5, 0.02, ''],
+                      ['rotX', 'Pitch X', -180, 180, 1, '°'],
+                      ['rotY', 'Yaw Y', -180, 180, 1, '°'],
+                    ] as const
+                  ).map(([prop, lbl, min, max, step, unit]) => {
+                    const val = evaluateKeyframedValue(clip, prop, localT);
+                    return (
+                      <div key={prop} className="param-row">
+                        <button
+                          className={`kf-btn ${hasKfAtPlayhead(prop) ? 'active' : ''}`}
+                          onClick={() => toggleKeyframe(clip.id, prop)}
+                          title={`Toggle ${lbl} keyframe`}
+                        >
+                          <Diamond size={10} />
+                        </button>
+                        <span className="param-label">{lbl}</span>
+                        <input
+                          type="range"
+                          className="studio-range"
+                          min={min}
+                          max={max}
+                          step={step}
+                          value={val}
+                          onPointerDown={beginBatchEdit}
+                          onPointerUp={(e) => {
+                            endBatchEdit();
+                            e.currentTarget.blur();
+                          }}
+                          onChange={(e) =>
+                            updateClipTransform(clip.id, { [prop]: Number(e.target.value) })
+                          }
+                        />
+                        <span className="param-val mono">
+                          {unit === '°' ? `${Math.round(val)}°` : val.toFixed(2)}
+                        </span>
+                      </div>
+                    );
+                  })}
+                  <div className="param-row">
+                    <span className="param-label">FOV</span>
+                    <input
+                      type="range"
+                      className="studio-range"
+                      min={20}
+                      max={90}
+                      step={1}
+                      value={clip.transform.perspectiveFov ?? 45}
+                      onPointerDown={beginBatchEdit}
+                      onPointerUp={(e) => {
+                        endBatchEdit();
+                        e.currentTarget.blur();
+                      }}
+                      onChange={(e) =>
+                        updateClipTransform(clip.id, { perspectiveFov: Number(e.target.value) })
+                      }
+                    />
+                    <span className="param-val mono">
+                      {Math.round(clip.transform.perspectiveFov ?? 45)}°
+                    </span>
+                  </div>
+                  <div className="param-row">
+                    <span className="param-label">Motion Blur</span>
+                    <input
+                      type="range"
+                      className="studio-range"
+                      min={0}
+                      max={1}
+                      step={0.05}
+                      value={clip.transform.motionBlur ?? 0}
+                      onPointerDown={beginBatchEdit}
+                      onPointerUp={(e) => {
+                        endBatchEdit();
+                        e.currentTarget.blur();
+                      }}
+                      onChange={(e) =>
+                        updateClipTransform(clip.id, { motionBlur: Number(e.target.value) })
+                      }
+                    />
+                    <span className="param-val mono">
+                      {Math.round((clip.transform.motionBlur ?? 0) * 100)}%
+                    </span>
+                  </div>
+                  <label style={{ display: 'flex', alignItems: 'center', gap: 7, fontSize: 11 }}>
+                    <input
+                      type="checkbox"
+                      checked={Boolean(clip.transform.backfaceCull)}
+                      onChange={(e) =>
+                        updateClipTransform(clip.id, { backfaceCull: e.target.checked }, true)
+                      }
+                    />
+                    Backface Cull (hide reverse side on flips)
+                  </label>
+                </div>
+
+                {/* Dedicated 3D Model (.GLB/.GLTF) Inspector */}
+                {clip.kind === 'model3d' && (() => {
+                  const m3 = { ...defaultModel3DConfig(), ...(clip.model3d ?? {}) };
+                  const anims = clipAsset?.modelAnimations ?? [];
+                  return (
+                    <div className="inspector-section">
+                      <div className="section-title">
+                        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                          <Layers size={12} color="#FACC15" /> 3D Model (.GLB)
+                        </span>
+                      </div>
+                      {anims.length > 0 && (
+                        <div className="param-row">
+                          <span className="param-label">Animation</span>
+                          <select
+                            className="studio-select"
+                            style={{ padding: '3px 6px' }}
+                            value={m3.animationName ?? anims[0]}
+                            onChange={(e) =>
+                              updateClipModel3D(clip.id, { animationName: e.target.value }, true)
+                            }
+                          >
+                            {anims.map((an) => (
+                              <option key={an} value={an}>
+                                {an}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                      )}
+                      <div style={{ display: 'flex', gap: 4 }}>
+                        {(['studio', 'dramatic', 'neon', 'flat'] as LightPreset3D[]).map((lp) => (
+                          <button
+                            key={lp}
+                            className={`btn-secondary ${m3.lightPreset === lp ? 'active' : ''}`}
+                            style={{ flex: 1, height: 22, fontSize: 10, padding: '0 4px', textTransform: 'capitalize' }}
+                            onClick={() => updateClipModel3D(clip.id, { lightPreset: lp }, true)}
+                          >
+                            {lp}
+                          </button>
+                        ))}
+                      </div>
+                      <div className="param-row">
+                        <span className="param-label">Auto-Spin Y</span>
+                        <input
+                          type="range"
+                          className="studio-range"
+                          min={-180}
+                          max={180}
+                          step={5}
+                          value={m3.autoSpinYDegPerSec ?? 0}
+                          onPointerDown={beginBatchEdit}
+                          onPointerUp={(e) => {
+                            endBatchEdit();
+                            e.currentTarget.blur();
+                          }}
+                          onChange={(e) =>
+                            updateClipModel3D(clip.id, { autoSpinYDegPerSec: Number(e.target.value) })
+                          }
+                        />
+                        <span className="param-val mono">{Math.round(m3.autoSpinYDegPerSec ?? 0)}°/s</span>
+                      </div>
+                      <div className="param-row">
+                        <span className="param-label">Anim Speed</span>
+                        <input
+                          type="range"
+                          className="studio-range"
+                          min={0}
+                          max={3}
+                          step={0.1}
+                          value={m3.animationSpeed ?? 1}
+                          onPointerDown={beginBatchEdit}
+                          onPointerUp={(e) => {
+                            endBatchEdit();
+                            e.currentTarget.blur();
+                          }}
+                          onChange={(e) =>
+                            updateClipModel3D(clip.id, { animationSpeed: Number(e.target.value) })
+                          }
+                        />
+                        <span className="param-val mono">{(m3.animationSpeed ?? 1).toFixed(1)}x</span>
+                      </div>
+                    </div>
+                  );
+                })()}
+
+                {/* Reusable Motion Presets */}
+                <div className="inspector-section">
+                  <div className="section-title">
+                    <span>Motion Presets</span>
+                    <button
+                      className="chip-btn"
+                      style={{ fontSize: 10, padding: '1px 6px' }}
+                      onClick={async () => {
+                        const preset: MotionPreset = {
+                          id: `preset_${Date.now().toString(36)}`,
+                          name: `${clip.name.slice(0, 14)} Style`,
+                          category: clip.kind,
+                          createdAt: new Date().toISOString(),
+                          transform: { ...clip.transform },
+                          color: { ...clip.color },
+                          keyframes: { ...clip.keyframes },
+                          model3d: clip.model3d ?? null,
+                        };
+                        try {
+                          await saveMotionPreset(preset);
+                          const refreshed = await listMotionPresets();
+                          setPresets(refreshed);
+                          showToast(`Saved preset "${preset.name}"`);
+                        } catch (e) {
+                          showToast(`Save preset failed: ${String(e)}`);
+                        }
+                      }}
+                    >
+                      <Save size={10} /> Save
+                    </button>
+                  </div>
+                  {presets.length === 0 ? (
+                    <span style={{ fontSize: 10.5, color: 'var(--text-muted)' }}>
+                      Save 2.5D/3D, color & keyframe styles for 1-click reuse.
+                    </span>
+                  ) : (
+                    <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4 }}>
+                      {presets.map((pr) => (
+                        <div key={pr.id} style={{ display: 'inline-flex', alignItems: 'center', gap: 2 }}>
+                          <button
+                            className="chip-btn"
+                            style={{ fontSize: 10, padding: '2px 7px' }}
+                            onClick={() => {
+                              applyMotionPresetToClip(clip.id, pr);
+                              showToast(`Applied "${pr.name}"`);
+                            }}
+                          >
+                            {pr.name}
+                          </button>
+                          <button
+                            className="icon-btn square"
+                            style={{ width: 18, height: 18 }}
+                            onClick={async () => {
+                              await deleteMotionPreset(pr.id);
+                              setPresets(await listMotionPresets());
+                            }}
+                            title="Delete preset"
+                          >
+                            <X size={9} />
+                          </button>
+                        </div>
+                      ))}
                     </div>
                   )}
                 </div>
@@ -827,14 +1165,35 @@ export const Inspector: React.FC = () => {
                       <select
                         className="studio-select"
                         value={mk.shape}
-                        onChange={(e) =>
-                          updateClipMask(clip.id, { shape: e.target.value as MaskShape }, true)
-                        }
+                        onChange={(e) => {
+                          const nextShape = e.target.value as MaskShape;
+                          const pts =
+                            nextShape === 'polygon' && (!mk.points || mk.points.length < 3)
+                              ? [
+                                  { x: 0.25, y: 0.2 },
+                                  { x: 0.75, y: 0.2 },
+                                  { x: 0.75, y: 0.8 },
+                                  { x: 0.25, y: 0.8 },
+                                ]
+                              : mk.points;
+                          updateClipMask(clip.id, { shape: nextShape, points: pts }, true);
+                          if (nextShape !== 'polygon') setMaskEditActive(false);
+                        }}
                       >
                         <option value="none">None</option>
                         <option value="rect">Rectangle</option>
                         <option value="ellipse">Ellipse / Circle</option>
+                        <option value="polygon">Polygon / Bezier Path</option>
                       </select>
+                      {mk.shape === 'polygon' && (
+                        <button
+                          className={`btn-secondary ${maskEditActive ? 'active' : ''}`}
+                          style={{ width: '100%', height: 26, fontSize: 11 }}
+                          onClick={() => setMaskEditActive(!maskEditActive)}
+                        >
+                          <Wand2 size={12} /> {maskEditActive ? 'Finish Editing Vertices' : 'Edit Mask Vertices'}
+                        </button>
+                      )}
                       {mk.shape !== 'none' && (
                         <>
                           <div className="param-row">
@@ -887,6 +1246,135 @@ export const Inspector: React.FC = () => {
                             />
                             Invert Mask
                           </label>
+                        </>
+                      )}
+                    </div>
+                  );
+                })()}
+
+                {/* AI Subject Cutout (Person Matte for Text / 3D Behind Subject) */}
+                {clip.kind === 'video' && clipAsset && (
+                  <div className="inspector-section">
+                    <div className="section-title">
+                      <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                        <Sparkles size={12} color="#22D3EE" /> AI Subject Cutout
+                      </span>
+                      {clip.subjectMattePath && (
+                        <button
+                          className="icon-btn square"
+                          style={{ width: 20, height: 20 }}
+                          onClick={() => setClipSubjectMatte(clip.id, null)}
+                          title="Clear Subject Cutout"
+                        >
+                          <X size={11} />
+                        </button>
+                      )}
+                    </div>
+                    <button
+                      className={`btn-secondary ${clip.subjectMattePath ? 'active' : ''}`}
+                      style={{ width: '100%', height: 26, fontSize: 11 }}
+                      disabled={cutoutBusy}
+                      onClick={async () => {
+                        setCutoutBusy(true);
+                        showToast('Generating AI Subject Cutout matte...');
+                        try {
+                          const res = await segmentClipSubject(
+                            clipAsset.path,
+                            clip.sourceInSec,
+                            Math.min(clip.durationSec * (clip.speed || 1), 60)
+                          );
+                          if (res.ok) {
+                            setClipSubjectMatte(clip.id, res.mattePath);
+                            showToast(`AI Cutout ready (${res.mode})`);
+                          }
+                        } catch (e) {
+                          showToast(`Cutout failed: ${String(e)}`);
+                        } finally {
+                          setCutoutBusy(false);
+                        }
+                      }}
+                    >
+                      <Sparkles size={12} />{' '}
+                      {cutoutBusy
+                        ? 'Segmenting...'
+                        : clip.subjectMattePath
+                          ? 'Cutout Active (Regenerate)'
+                          : 'Generate Person Cutout'}
+                    </button>
+                  </div>
+                )}
+
+                {/* Audio-Reactive Motion (Beat / Peak Driven) */}
+                {(() => {
+                  const ar = clip.audioReactive?.[0];
+                  const active = Boolean(ar?.enabled);
+                  return (
+                    <div className="inspector-section">
+                      <div className="section-title">
+                        <span>Audio-Reactive Motion</span>
+                        <input
+                          type="checkbox"
+                          checked={active}
+                          onChange={(e) => {
+                            if (e.target.checked) {
+                              setClipAudioReactive(clip.id, [
+                                ar ?? {
+                                  id: `ar_${Date.now().toString(36)}`,
+                                  enabled: true,
+                                  sourceTrackId: 'master',
+                                  target: 'scale',
+                                  sensitivity: 0.75,
+                                  smoothing: 0.35,
+                                  threshold: 0.18,
+                                },
+                                ...(ar ? [] : []),
+                              ].map((b, i) => (i === 0 ? { ...b, enabled: true } : b)));
+                            } else if (ar) {
+                              setClipAudioReactive(clip.id, [{ ...ar, enabled: false }]);
+                            }
+                          }}
+                        />
+                      </div>
+                      {active && ar && (
+                        <>
+                          <div className="param-row">
+                            <span className="param-label">Drive Prop</span>
+                            <select
+                              className="studio-select"
+                              style={{ padding: '3px 6px' }}
+                              value={ar.target}
+                              onChange={(e) =>
+                                setClipAudioReactive(clip.id, [
+                                  { ...ar, target: e.target.value as AudioReactiveTarget },
+                                ])
+                              }
+                            >
+                              <option value="scale">Scale Pulse</option>
+                              <option value="z">3D Depth Z</option>
+                              <option value="rotY">3D Yaw Spin</option>
+                              <option value="shake">Camera Shake</option>
+                              <option value="exposure">Exposure Flash</option>
+                            </select>
+                          </div>
+                          <div className="param-row">
+                            <span className="param-label">Sensitivity</span>
+                            <input
+                              type="range"
+                              className="studio-range"
+                              min={0.1}
+                              max={2}
+                              step={0.05}
+                              value={ar.sensitivity}
+                              onChange={(e) =>
+                                setClipAudioReactive(
+                                  clip.id,
+                                  [{ ...ar, sensitivity: Number(e.target.value) }],
+                                  false
+                                )
+                              }
+                            />
+                            <span className="param-val mono">{Math.round(ar.sensitivity * 100)}%</span>
+                          </div>
                         </>
                       )}
                     </div>
@@ -1565,13 +2053,21 @@ export const Inspector: React.FC = () => {
                     />
                     <span className="param-val mono">{clip.fadeOutSec.toFixed(2)}s</span>
                   </div>
-                  <div style={{ display: 'flex', gap: 6 }}>
+                  <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
                     <button
                       className={`btn-secondary ${clip.muted ? 'active' : ''}`}
                       style={{ flex: 1 }}
                       onClick={() => updateClipProps(clip.id, { muted: !clip.muted }, true)}
                     >
                       {clip.muted ? 'Unmute' : 'Mute'}
+                    </button>
+                    <button
+                      className="btn-secondary"
+                      style={{ flex: 1 }}
+                      onClick={() => setCurveEditorOpen(true, 'volume')}
+                      title="Edit Volume Automation Curve"
+                    >
+                      <Activity size={12} /> Envelope
                     </button>
                     {clip.kind === 'video' && (
                       <button
@@ -1583,7 +2079,49 @@ export const Inspector: React.FC = () => {
                         <Scissors size={12} /> Detach A1
                       </button>
                     )}
+                    {clipAsset?.hasAudio && (
+                      <button
+                        className="btn-secondary"
+                        style={{ width: '100%' }}
+                        disabled={stemBusy}
+                        onClick={async () => {
+                          setStemBusy(true);
+                          showToast('Separating Vocals & Music stems...');
+                          try {
+                            const res = await separateAudioStems(clipAsset.path);
+                            if (res.ok) {
+                              const imp = await importMediaFiles([res.vocalsPath, res.otherPath], false);
+                              if (imp.length > 0) addMediaAssets(imp);
+                              showToast(`Stems added to Media Bin (${res.mode})`);
+                            }
+                          } catch (e) {
+                            showToast(`Stem split failed: ${String(e)}`);
+                          } finally {
+                            setStemBusy(false);
+                          }
+                        }}
+                      >
+                        <Sparkles size={12} /> {stemBusy ? 'Splitting Stems...' : 'Split Vocals / Music Stems'}
+                      </button>
+                    )}
                   </div>
+                  {clipTrack?.autoSilenceDrop && (
+                    <div className="param-row" style={{ marginTop: 4 }}>
+                      <span className="param-label">Duck Depth</span>
+                      <input
+                        type="range"
+                        className="studio-range"
+                        min={-36}
+                        max={-3}
+                        step={1}
+                        value={clipTrack.duckDepthDb ?? -14}
+                        onChange={(e) =>
+                          updateTrack(clipTrack.id, { duckDepthDb: Number(e.target.value) })
+                        }
+                      />
+                      <span className="param-val mono">{Math.round(clipTrack.duckDepthDb ?? -14)}dB</span>
+                    </div>
+                  )}
                 </div>
 
                 {/* Audio Sweetening (3-Band EQ, High-Pass, Denoise, Loudness Normalize) */}

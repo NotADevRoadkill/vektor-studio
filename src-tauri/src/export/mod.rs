@@ -2,6 +2,7 @@ pub mod analyzer;
 pub mod ass_captions;
 pub mod graphics;
 pub mod pipeline;
+pub mod render3d;
 pub mod subpixel;
 pub mod types;
 

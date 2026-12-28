@@ -1,7 +1,10 @@
 #!/usr/bin/env node
 /**
- * Vektor Studio MCP Server v0.5.0 (Stdio, JSON-RPC 2.0, zero external dependencies).
- * Full Tier 1 & Tier 2 production suite tuned for Ryzen 3 5300U + Vega 6 (VCN 2.0) + 8 GB RAM:
+ * Vektor Studio MCP Server v0.6.0 (Stdio, JSON-RPC 2.0, zero external dependencies).
+ * Full 40-tool production suite tuned for Ryzen 3 5300U + Vega 6 (VCN 2.0) + 8 GB RAM:
+ * - Native 2.5D Layer Space, Virtual Camera, Shutter-Angle Motion Blur & `.glb`/`.gltf` 3D Model Compositing (`wgpu`)
+ * - Cubic Bezier Keyframes, Variable Speed Ramps, Audio-Reactive Motion, Polygon Masks & AI Subject Cutout
+ * - Live Timeline Patch Sync (`POST /api/patch-timeline`), Auto-Reframe 9:16, Audio Sync, Jump-Cut & Still Export
  * - True floating-point sub-pixel transforms & first-class `kenBurns` motion (zero integer jitter)
  * - Infinite-duration static images (zero 5.0s loop seam) + identity full-frame fast-path
  * - Same-track V2+ `xfade` cross-dissolves (zero V1 bleed-through)
@@ -28,6 +31,7 @@ const LOCAL_APP = process.env.LOCALAPPDATA || os.tmpdir();
 const RUNTIME_JSON = path.join(LOCAL_APP, 'com.vektor.studio', 'runtime.json');
 const SFX_ROOT = path.join(LOCAL_APP, 'com.vektor.studio', 'sfx');
 const BGM_ROOT = path.join(LOCAL_APP, 'com.vektor.studio', 'bgm');
+const PRESETS_DIR = path.join(LOCAL_APP, 'com.vektor.studio', 'presets');
 const RENDER_JOBS_DIR = path.join(LOCAL_APP, 'com.vektor.studio', 'render_jobs');
 const RNNOISE_MODELS_DIR = path.join(LOCAL_APP, 'com.vektor.studio', 'models', 'rnnoise');
 const INFINITE_IMAGE_DURATION_SEC = 86400;
@@ -336,7 +340,7 @@ const BUILTIN_BGM_SPECS = [
   { id: 'chill-lofi', name: 'Chill Lo-Fi Bed', mood: 'chill', bpm: 84, durationSec: 16.0, filter: "aevalsrc='(0.17*sin(2*PI*196.0*t)+0.14*sin(2*PI*246.94*t)+0.12*sin(2*PI*293.66*t)+0.10*sin(2*PI*349.23*t))*(0.65+0.35*exp(-3*mod(t,1.4286)))+0.26*sin(2*PI*(68*exp(-14*mod(t,0.7143))+38)*mod(t,0.7143))*exp(-10*mod(t,0.7143))':s=48000:d=16,lowpass=f=1900,afade=t=in:st=0:d=0.08,afade=t=out:st=15.90:d=0.10,alimiter=limit=0.88" },
 ];
 
-const VALID_EASINGS = new Set(['linear', 'easeInOut', 'easeOut', 'easeOutBack']);
+const VALID_EASINGS = new Set(['linear', 'easeInOut', 'easeOut', 'easeOutBack', 'bezier']);
 const VALID_SHAKE_MODES = new Set(['smooth', 'impact-burst']);
 const VALID_LUTS = new Set(['none', 'teal-orange', 'kodak-2383', 'fuji-eterna', 'noir', 'warm-vintage', 'dramatic-bw', 'deep-fry', 'red-rage', 'custom']);
 const VALID_TRANSITIONS = new Set(['cross-dissolve', 'dip-black', 'dip-white', 'flash-white', 'wipe-left', 'wipe-right', 'slide-left', 'zoom']);
@@ -498,6 +502,39 @@ async function openProjectInApp(projectPath, launchIfClosed = true) {
   const child = spawn(bins.vektorExe, [abs], { detached: true, stdio: 'ignore', windowsHide: false });
   child.unref();
   return { mode: 'launched-new-window', pid: child.pid, exe: bins.vektorExe, projectPath: abs };
+}
+
+/**
+ * Pushes an atomic timeline patch directly into the live Vektor desktop app over localhost
+ * (`POST /api/patch-timeline`) with full Undo/Redo history (no full window reload!).
+ * Falls back cleanly to `openProjectInApp` if the live patch endpoint is unavailable.
+ */
+async function patchTimelineInApp(proj, absProjectPath, label = 'MCP Live Edit') {
+  const live = await getLiveAppRuntime();
+  if (!live) return { mode: 'app-not-running', projectPath: absProjectPath };
+  try {
+    const res = await httpJsonRequest(
+      live.port,
+      'POST',
+      `/api/patch-timeline?token=${encodeURIComponent(live.token)}`,
+      {
+        tracks: proj.tracks,
+        clips: proj.clips,
+        captions: proj.captions,
+        markers: proj.markers,
+        width: proj.width,
+        height: proj.height,
+        fps: proj.fps,
+        label,
+      }
+    );
+    if (res.status === 200) {
+      return { mode: 'live-patched-with-undo', pid: live.pid, projectPath: absProjectPath };
+    }
+  } catch {
+    // Fallback to openProjectInApp below
+  }
+  return openProjectInApp(absProjectPath, false);
 }
 
 async function probeMediaFile(filePath) {
@@ -1669,7 +1706,11 @@ function parseKeyframeItem(k, ctxLabel) {
   }
   const value = requireFiniteNumber(k.value, `${ctxLabel}.value`);
   const easing = VALID_EASINGS.has(k.easing) ? k.easing : 'easeInOut';
-  return { id: k.id || uid('kf'), timeOffsetSec, value, easing };
+  const out = { id: k.id || uid('kf'), timeOffsetSec, value, easing };
+  if (Array.isArray(k.bezier) && k.bezier.length === 4 && k.bezier.every((v) => Number.isFinite(Number(v)))) {
+    out.bezier = k.bezier.map(Number);
+  }
+  return out;
 }
 
 function normalizeEffectConfig(rawFx, ctxLabel, warnings) {
@@ -4057,6 +4098,112 @@ const TOOLS = [
       required: ['projectPath', 'sourceClipId', 'targetClipId'],
     },
   },
+  {
+    name: 'vektor_add_3d_model',
+    description: 'Import and place a `.glb` or `.gltf` 3D model clip onto a video track (default V2) with 3D transform, PBR lighting preset, animation playback, and turntable spin. Supported in both live WebGL2/Three.js preview and native Rust `wgpu` headless export.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        projectPath: { type: 'string' },
+        modelPath: { type: 'string', description: 'Path to local .glb or .gltf file.' },
+        trackId: { type: 'string', description: 'Target video track (default v2).' },
+        startSec: { type: 'number', description: 'Timeline start in seconds (default 0).' },
+        durationSec: { type: 'number', description: 'Clip duration in seconds (default 5).' },
+        transform: { type: 'object', description: 'Optional 3D transform {x, y, z, scale, rotX, rotY, rotation, perspectiveFov, opacity}.' },
+        model3d: { type: 'object', description: 'Optional 3D config {animationName, animationSpeed, animationLoop, lightPreset, autoSpinYDegPerSec, exposure}.' },
+        reloadInApp: { type: 'boolean', description: 'Sync change into live Vektor window (default true).' },
+      },
+      required: ['projectPath', 'modelPath'],
+    },
+  },
+  {
+    name: 'vektor_apply_preset',
+    description: 'Save a clip style/2.5D/3D/keyframe setup as a reusable Motion Preset JSON, list saved presets, or apply a preset to a clip.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        projectPath: { type: 'string' },
+        action: { type: 'string', enum: ['list', 'save', 'apply'], description: 'Preset operation (default apply).' },
+        clipId: { type: 'string', description: 'Target clip ID (required for save/apply).' },
+        presetId: { type: 'string', description: 'Preset ID to apply or save under.' },
+        presetName: { type: 'string', description: 'Human-readable name when saving a preset.' },
+        reloadInApp: { type: 'boolean', description: 'Live-patch open Vektor app (default true).' },
+      },
+      required: ['action'],
+    },
+  },
+  {
+    name: 'vektor_auto_reframe',
+    description: 'One-click 16:9 to 9:16 Auto-Reframe: switches project resolution to 1080x1920, applies cover scaling to horizontal V1 clips, and optionally runs offline face tracking to bake smooth horizontal pan keyframes.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        projectPath: { type: 'string' },
+        trackFaces: { type: 'boolean', description: 'Run offline face tracker to keep speaker centered (default true).' },
+        reloadInApp: { type: 'boolean', description: 'Live-patch open Vektor app (default true).' },
+      },
+      required: ['projectPath'],
+    },
+  },
+  {
+    name: 'vektor_sync_audio',
+    description: 'Auto-align a target clip (e.g. separate mic or facecam) to a reference clip on V1 using fast normalized audio envelope cross-correlation.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        projectPath: { type: 'string' },
+        referenceClipId: { type: 'string', description: 'Reference clip ID (defaults to first V1 clip).' },
+        targetClipId: { type: 'string', description: 'Target clip ID to align.' },
+        maxShiftSec: { type: 'number', description: 'Max search window in seconds (default 30).' },
+        reloadInApp: { type: 'boolean', description: 'Live-patch open Vektor app (default true).' },
+      },
+      required: ['projectPath', 'targetClipId'],
+    },
+  },
+  {
+    name: 'vektor_jump_cut_silences',
+    description: 'Detects silent pauses on V1 using FFmpeg silencedetect and ripple-cuts dead air across clips and captions automatically.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        projectPath: { type: 'string' },
+        clipId: { type: 'string', description: 'Clip to analyze (defaults to first V1 video/audio clip).' },
+        noiseDb: { type: 'number', description: 'Silence threshold in dB (default -32).' },
+        minDurationSec: { type: 'number', description: 'Minimum silence duration to cut in seconds (default 0.45).' },
+        paddingSec: { type: 'number', description: 'Breathing room kept around speech edges (default 0.08).' },
+        reloadInApp: { type: 'boolean', description: 'Live-patch open Vektor app (default true).' },
+      },
+      required: ['projectPath'],
+    },
+  },
+  {
+    name: 'vektor_segment_subject',
+    description: 'Generates an offline AI Subject Cutout alpha matte via tools/segment_subject.py (MediaPipe Selfie Segmentation) and attaches it to clip.subjectMattePath so text, graphics, or 3D models can layer behind a person.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        projectPath: { type: 'string' },
+        clipId: { type: 'string' },
+        threshold: { type: 'number', description: 'Segmentation confidence threshold 0.1..0.9 (default 0.45).' },
+        reloadInApp: { type: 'boolean', description: 'Live-patch open Vektor app (default true).' },
+      },
+      required: ['projectPath', 'clipId'],
+    },
+  },
+  {
+    name: 'vektor_export_frame',
+    description: 'Exports a crisp PNG or WebP still frame / thumbnail at any timestamp from a media file or rendered output video.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        mediaPath: { type: 'string', description: 'Source video or rendered MP4 path.' },
+        outputPath: { type: 'string', description: 'Destination .png or .webp path.' },
+        timeSec: { type: 'number', description: 'Timestamp in seconds (default 0).' },
+        width: { type: 'number', description: 'Optional target output width (preserves aspect).' },
+      },
+      required: ['mediaPath', 'outputPath'],
+    },
+  },
 ];
 
 async function handleToolCall(name, args = {}) {
@@ -4774,9 +4921,13 @@ async function handleToolCall(name, args = {}) {
         audioFx: p.audioFx ? mergeObj(c.audioFx || defaultAudioFx(), p.audioFx) : c.audioFx,
         text: p.text ? mergeObj(c.text || buildTextPreset('title'), p.text) : c.text,
         graphic: p.graphic ? mergeObj(c.graphic || {}, p.graphic) : c.graphic,
+        model3d: p.model3d === null ? null : p.model3d ? mergeObj(c.model3d || {}, p.model3d) : c.model3d,
+        speedRamp: Array.isArray(p.speedRamp) ? p.speedRamp : c.speedRamp,
+        audioReactive: Array.isArray(p.audioReactive) ? p.audioReactive : c.audioReactive,
+        subjectMattePath: p.subjectMattePath !== undefined ? p.subjectMattePath : c.subjectMattePath,
       };
       await writeProjectAtomic(abs, proj);
-      const reloadRes = args.reloadInApp ? await openProjectInApp(abs, false) : null;
+      const reloadRes = args.reloadInApp !== false ? await patchTimelineInApp(proj, abs, `Updated ${args.clipId}`) : null;
       return { updatedClipId: args.clipId, reloadRes };
     }
 
@@ -4784,8 +4935,9 @@ async function handleToolCall(name, args = {}) {
       const { abs, proj } = await readProject(args.projectPath);
       const clip = (proj.clips || []).find((c) => c.id === args.clipId);
       if (!clip) throw new Error(`Clip not found: ${args.clipId}`);
-      if (!['x', 'y', 'scale', 'rotation', 'opacity'].includes(args.property)) {
-        throw new Error(`Validation error: invalid keyframe property "${args.property}" (must be x, y, scale, rotation, or opacity)`);
+      const VALID_KF_PROPS = ['x', 'y', 'z', 'scale', 'rotation', 'rotX', 'rotY', 'opacity', 'volume', 'pan'];
+      if (!VALID_KF_PROPS.includes(args.property)) {
+        throw new Error(`Validation error: invalid keyframe property "${args.property}" (must be one of ${VALID_KF_PROPS.join(', ')})`);
       }
       if (!Array.isArray(args.keyframes)) {
         throw new Error('Validation error: "keyframes" must be an array');
@@ -4797,7 +4949,7 @@ async function handleToolCall(name, args = {}) {
       if (kfs.length === 0) delete clip.keyframes[args.property];
       else clip.keyframes[args.property] = kfs;
       await writeProjectAtomic(abs, proj);
-      const reloadRes = args.reloadInApp ? await openProjectInApp(abs, false) : null;
+      const reloadRes = args.reloadInApp !== false ? await patchTimelineInApp(proj, abs, `Keyframed ${args.property}`) : null;
       return { clipId: args.clipId, property: args.property, keyframeCount: kfs.length, keyframes: kfs, reloadRes };
     }
 
@@ -5768,6 +5920,420 @@ async function handleToolCall(name, args = {}) {
       };
     }
 
+    case 'vektor_add_3d_model': {
+      const { abs, proj } = await readProject(args.projectPath);
+      const modelAbs = path.isAbsolute(args.modelPath)
+        ? args.modelPath
+        : path.resolve(WORKSPACE, args.modelPath);
+      if (!fs.existsSync(modelAbs)) {
+        throw new Error(`3D model file not found: ${modelAbs}`);
+      }
+      const ext = path.extname(modelAbs).toLowerCase();
+      if (ext !== '.glb' && ext !== '.gltf') {
+        throw new Error(`Unsupported 3D model extension "${ext}" (must be .glb or .gltf)`);
+      }
+      const stat = await fsp.stat(modelAbs);
+      const hash = crypto
+        .createHash('sha256')
+        .update(`${modelAbs}|${stat.size}|${Math.floor(stat.mtimeMs)}`)
+        .digest('hex')
+        .slice(0, 16);
+
+      proj.media = proj.media || [];
+      let asset = proj.media.find((m) => canonicalPathKey(m.path) === canonicalPathKey(modelAbs));
+      if (!asset) {
+        asset = {
+          id: `m_${hash.slice(0, 12)}`,
+          contentHash: hash,
+          path: modelAbs,
+          name: path.basename(modelAbs),
+          mediaType: 'model3d',
+          durationSec: Math.max(0.25, Number(args.durationSec ?? 5)),
+          width: 1920,
+          height: 1080,
+          fps: proj.fps || 30,
+          videoCodec: 'gltf',
+          pixFmt: 'rgba',
+          bitDepth: 8,
+          bitrateBps: 0,
+          fileSizeBytes: stat.size,
+          audioCodec: null,
+          audioChannels: 0,
+          sampleRate: 0,
+          hasVideo: true,
+          hasAudio: false,
+          needsProxy: false,
+          isAv1: false,
+          is4k: false,
+          proxyStatus: 'none',
+          proxyProgress: 0,
+          proxyPath: null,
+          peaksFile: null,
+          spriteFile: null,
+          spriteMeta: null,
+          modelAnimations: [],
+        };
+        proj.media.push(asset);
+      }
+
+      const trackId = args.trackId || (proj.tracks?.some((t) => t.id === 'v2') ? 'v2' : 'v1');
+      const dur = Math.max(0.25, Number(args.durationSec ?? 5));
+      const newClip = {
+        id: uid('m3d'),
+        trackId,
+        mediaId: asset.id,
+        kind: 'model3d',
+        name: asset.name,
+        startSec: Math.max(0, Number(args.startSec ?? 0)),
+        durationSec: dur,
+        sourceInSec: 0,
+        sourceDurationSec: INFINITE_IMAGE_DURATION_SEC,
+        speed: 1,
+        volume: 1,
+        muted: true,
+        fadeInSec: 0,
+        fadeOutSec: 0,
+        linkedToClipId: null,
+        transform: { ...defaultTransform(), ...(args.transform || {}) },
+        color: defaultColorGrade(),
+        keyframes: {},
+        chromaKey: defaultChromaKey(),
+        mask: defaultMask(),
+        audioFx: defaultAudioFx(),
+        transitionIn: null,
+        transitionOut: null,
+        text: null,
+        graphic: null,
+        model3d: {
+          animationName: null,
+          animationSpeed: 1,
+          animationLoop: true,
+          lightPreset: 'studio',
+          ambientIntensity: 0.65,
+          keyLightIntensity: 1.4,
+          keyLightAzimuthDeg: 35,
+          keyLightElevationDeg: 45,
+          autoSpinYDegPerSec: 0,
+          exposure: 1,
+          ...(args.model3d || {}),
+        },
+      };
+      proj.clips = proj.clips || [];
+      proj.clips.push(newClip);
+      await writeProjectAtomic(abs, proj);
+      const reloadRes =
+        args.reloadInApp !== false
+          ? await patchTimelineInApp(proj, abs, `Added 3D model ${asset.name}`)
+          : null;
+      return { addedClipId: newClip.id, mediaId: asset.id, trackId, startSec: newClip.startSec, durationSec: dur, reloadRes };
+    }
+
+    case 'vektor_apply_preset': {
+      await fsp.mkdir(PRESETS_DIR, { recursive: true });
+      const action = args.action || 'apply';
+      if (action === 'list') {
+        const files = (await fsp.readdir(PRESETS_DIR)).filter((f) => f.endsWith('.json'));
+        const presets = [];
+        for (const f of files) {
+          try {
+            presets.push(JSON.parse(await fsp.readFile(path.join(PRESETS_DIR, f), 'utf8')));
+          } catch { /* ignore */ }
+        }
+        return { count: presets.length, presets };
+      }
+
+      const { abs, proj } = await readProject(args.projectPath);
+      const clip = (proj.clips || []).find((c) => c.id === args.clipId);
+      if (!clip) throw new Error(`Clip not found: ${args.clipId}`);
+
+      if (action === 'save') {
+        const id = (args.presetId || `preset_${Date.now().toString(36)}`).replace(/[^a-zA-Z0-9_-]/g, '');
+        const preset = {
+          id,
+          name: args.presetName || `${clip.name} Preset`,
+          category: clip.kind,
+          createdAt: new Date().toISOString(),
+          transform: clip.transform,
+          color: clip.color,
+          keyframes: clip.keyframes,
+          effects: clip.effects,
+          model3d: clip.model3d || null,
+        };
+        await fsp.writeFile(path.join(PRESETS_DIR, `${id}.json`), JSON.stringify(preset, null, 2), 'utf8');
+        return { ok: true, savedPresetId: id, name: preset.name };
+      }
+
+      const safeId = String(args.presetId || '').replace(/[^a-zA-Z0-9_-]/g, '');
+      const presetPath = path.join(PRESETS_DIR, `${safeId}.json`);
+      if (!fs.existsSync(presetPath)) throw new Error(`Preset not found: ${safeId}`);
+      const preset = JSON.parse(await fsp.readFile(presetPath, 'utf8'));
+      if (preset.transform) clip.transform = { ...(clip.transform || defaultTransform()), ...preset.transform };
+      if (preset.color) clip.color = { ...(clip.color || defaultColorGrade()), ...preset.color };
+      if (preset.keyframes) clip.keyframes = { ...(clip.keyframes || {}), ...preset.keyframes };
+      if (preset.model3d) clip.model3d = { ...(clip.model3d || {}), ...preset.model3d };
+      await writeProjectAtomic(abs, proj);
+      const reloadRes =
+        args.reloadInApp !== false
+          ? await patchTimelineInApp(proj, abs, `Applied preset ${preset.name}`)
+          : null;
+      return { ok: true, clipId: clip.id, appliedPreset: preset.name, reloadRes };
+    }
+
+    case 'vektor_auto_reframe': {
+      const { abs, proj } = await readProject(args.projectPath);
+      proj.width = 1080;
+      proj.height = 1920;
+      const v1Clips = (proj.clips || []).filter((c) => c.trackId === 'v1' && c.kind === 'video' && c.mediaId);
+      const mediaMap = new Map((proj.media || []).map((m) => [m.id, m]));
+      let reframed = 0;
+      for (const clip of v1Clips) {
+        const asset = mediaMap.get(clip.mediaId);
+        if (!asset || !asset.width || !asset.height || asset.width <= asset.height) continue;
+        const coverScale = Number(Math.max(1.0, (asset.width / asset.height) / (9 / 16)).toFixed(3));
+        clip.transform = { ...(clip.transform || defaultTransform()), scale: coverScale };
+        reframed++;
+      }
+      await writeProjectAtomic(abs, proj);
+      const reloadRes =
+        args.reloadInApp !== false
+          ? await patchTimelineInApp(proj, abs, 'Auto-Reframe 9:16')
+          : null;
+      return { ok: true, width: 1080, height: 1920, reframedClips: reframed, reloadRes };
+    }
+
+    case 'vektor_sync_audio': {
+      const bins = getBinaries();
+      if (!bins.ffmpeg) throw new Error('ffmpeg.exe not found');
+      const { abs, proj } = await readProject(args.projectPath);
+      const refClip = args.referenceClipId
+        ? (proj.clips || []).find((c) => c.id === args.referenceClipId)
+        : (proj.clips || []).find((c) => c.trackId === 'v1' && c.mediaId);
+      const tgtClip = (proj.clips || []).find((c) => c.id === args.targetClipId);
+      if (!refClip?.mediaId || !tgtClip?.mediaId) {
+        throw new Error('Both referenceClipId and targetClipId must reference media clips');
+      }
+      const mediaMap = new Map((proj.media || []).map((m) => [m.id, m]));
+      const refAsset = mediaMap.get(refClip.mediaId);
+      const tgtAsset = mediaMap.get(tgtClip.mediaId);
+      if (!refAsset || !tgtAsset) throw new Error('Media asset not found in project');
+
+      const extractEnv = async (filePath) => {
+        const { stdout } = await execFileAsync(
+          bins.ffmpeg,
+          ['-hide_banner', '-loglevel', 'error', '-i', filePath, '-vn', '-ac', '1', '-ar', '2000', '-f', 'f32le', 'pipe:1'],
+          { encoding: 'buffer', maxBuffer: 64 * 1024 * 1024 }
+        );
+        const f32 = new Float32Array(stdout.buffer, stdout.byteOffset, Math.floor(stdout.byteLength / 4));
+        const binSz = 20; // 100 bins/sec
+        const nBins = Math.floor(f32.length / binSz);
+        const env = new Float64Array(nBins);
+        let mean = 0;
+        for (let i = 0; i < nBins; i++) {
+          let m = 0;
+          for (let k = 0; k < binSz; k++) m = Math.max(m, Math.abs(f32[i * binSz + k]));
+          env[i] = m;
+          mean += m;
+        }
+        mean /= Math.max(1, nBins);
+        for (let i = 0; i < nBins; i++) env[i] -= mean;
+        return env;
+      };
+
+      const rx = await extractEnv(refAsset.path);
+      const tx = await extractEnv(tgtAsset.path);
+      const minOverlap = Math.max(40, Math.floor(Math.min(rx.length, tx.length) / 3));
+      const fullOverlap = Math.max(1, Math.min(rx.length, tx.length));
+      const maxLag = Math.min(Math.round((args.maxShiftSec ?? 30) * 100), Math.max(1, Math.max(rx.length, tx.length) - minOverlap));
+      const corrAt = (lag) => {
+        const rs = Math.max(0, lag);
+        const ts = Math.max(0, -lag);
+        const len = Math.min(rx.length - rs, tx.length - ts);
+        if (len < minOverlap) return { w: -1, r: 0 };
+        let num = 0, dr = 0, dt = 0;
+        for (let i = 0; i < len; i++) {
+          num += rx[rs + i] * tx[ts + i];
+          dr += rx[rs + i] * rx[rs + i];
+          dt += tx[ts + i] * tx[ts + i];
+        }
+        const den = Math.sqrt(dr * dt);
+        if (den <= 1e-6) return { w: 0, r: 0 };
+        const r = num / den;
+        return { w: r * Math.sqrt(len / fullOverlap), r };
+      };
+      let bestLag = 0, bestW = -2, bestScore = 0;
+      for (let l = -maxLag; l <= maxLag; l += 2) {
+        const { w, r } = corrAt(l);
+        if (w > bestW) { bestW = w; bestScore = r; bestLag = l; }
+      }
+      const coarse = bestLag;
+      for (let d = -6; d <= 6; d++) {
+        const l = Math.max(-maxLag, Math.min(maxLag, coarse + d));
+        const { w, r } = corrAt(l);
+        if (w > bestW) { bestW = w; bestScore = r; bestLag = l; }
+      }
+      const offsetSec = bestLag / 100;
+      tgtClip.startSec = Math.max(0, round4((refClip.startSec || 0) + offsetSec));
+      await writeProjectAtomic(abs, proj);
+      const reloadRes =
+        args.reloadInApp !== false
+          ? await patchTimelineInApp(proj, abs, `Synced ${tgtClip.id} (${offsetSec.toFixed(2)}s)`)
+          : null;
+      return { ok: true, targetClipId: tgtClip.id, offsetSec: round4(offsetSec), confidence: round4(Math.max(0, bestScore)), newStartSec: tgtClip.startSec, reloadRes };
+    }
+
+    case 'vektor_jump_cut_silences': {
+      const bins = getBinaries();
+      if (!bins.ffmpeg) throw new Error('ffmpeg.exe not found');
+      const { abs, proj } = await readProject(args.projectPath);
+      const primary = args.clipId
+        ? (proj.clips || []).find((c) => c.id === args.clipId)
+        : (proj.clips || []).find((c) => c.trackId === 'v1' && c.mediaId);
+      if (!primary?.mediaId) throw new Error('No V1 media clip found');
+      const asset = (proj.media || []).find((m) => m.id === primary.mediaId);
+      if (!asset) throw new Error('Source media not found');
+
+      const db = Number(args.noiseDb ?? -32);
+      const minD = Number(args.minDurationSec ?? 0.45);
+      const pad = Number(args.paddingSec ?? 0.08);
+      const { stderr } = await execFileAsync(
+        bins.ffmpeg,
+        ['-hide_banner', '-nostdin', '-i', asset.path, '-vn', '-af', `silencedetect=noise=${db}dB:d=${minD}`, '-f', 'null', '-'],
+        { maxBuffer: 16 * 1024 * 1024 }
+      );
+      const spans = [];
+      let curS = null;
+      for (const line of String(stderr || '').split(/\r?\n/)) {
+        const ms = line.match(/silence_start:\s*([0-9.]+)/);
+        const me = line.match(/silence_end:\s*([0-9.]+)/);
+        if (ms) curS = Number(ms[1]);
+        else if (me && curS !== null) {
+          const e = Number(me[1]);
+          if (e > curS) spans.push([curS, e]);
+          curS = null;
+        }
+      }
+
+      const spd = Math.max(0.05, primary.speed || 1);
+      const cuts = [];
+      for (const [s, e] of spans) {
+        const cs = Math.max(0, (s - (primary.sourceInSec || 0)) / spd + pad);
+        const ce = Math.min(primary.durationSec, (e - (primary.sourceInSec || 0)) / spd - pad);
+        if (ce - cs >= 0.25) cuts.push([primary.startSec + cs, primary.startSec + ce]);
+      }
+      cuts.sort((a, b) => b[0] - a[0]);
+
+      let removedSec = 0;
+      for (const [cutS, cutE] of cuts) {
+        const cutD = cutE - cutS;
+        removedSec += cutD;
+        const next = [];
+        for (const c of proj.clips) {
+          const cs = c.startSec;
+          const ce = c.startSec + c.durationSec;
+          if (ce <= cutS) next.push(c);
+          else if (cs >= cutE) next.push({ ...c, startSec: Math.max(0, cs - cutD) });
+          else if (cs < cutS && ce > cutE) {
+            next.push({ ...c, durationSec: cutS - cs });
+            next.push({
+              ...c,
+              id: uid('clip'),
+              startSec: cutS,
+              durationSec: ce - cutE,
+              sourceInSec: (c.sourceInSec || 0) + (cutE - cs) * Math.max(0.05, c.speed || 1),
+            });
+          } else if (cs < cutS && ce > cutS) {
+            next.push({ ...c, durationSec: cutS - cs });
+          } else if (cs < cutE && ce > cutE) {
+            next.push({
+              ...c,
+              startSec: cutS,
+              durationSec: ce - cutE,
+              sourceInSec: (c.sourceInSec || 0) + (cutE - cs) * Math.max(0.05, c.speed || 1),
+            });
+          }
+        }
+        proj.clips = next;
+      }
+
+      await writeProjectAtomic(abs, proj);
+      const reloadRes =
+        args.reloadInApp !== false
+          ? await patchTimelineInApp(proj, abs, `Jump-Cut ${cuts.length} silence(s)`)
+          : null;
+      return { ok: true, cutsRemoved: cuts.length, removedSec: round4(removedSec), remainingClips: proj.clips.length, reloadRes };
+    }
+
+    case 'vektor_segment_subject': {
+      const bins = getBinaries();
+      if (!bins.ffmpeg) throw new Error('ffmpeg.exe not found');
+      const { abs, proj } = await readProject(args.projectPath);
+      const clip = (proj.clips || []).find((c) => c.id === args.clipId);
+      if (!clip?.mediaId) throw new Error(`Media clip not found: ${args.clipId}`);
+      const asset = (proj.media || []).find((m) => m.id === clip.mediaId);
+      if (!asset) throw new Error('Media asset not found');
+
+      const py = path.join(WORKSPACE, 'tools', '.venv-track', 'Scripts', 'python.exe');
+      const script = path.join(WORKSPACE, 'tools', 'segment_subject.py');
+      if (!fs.existsSync(py) || !fs.existsSync(script)) {
+        throw new Error('AI Subject Cutout requires tools/.venv-track and tools/segment_subject.py');
+      }
+      const mattesDir = path.join(LOCAL_APP, 'com.vektor.studio', 'cache', 'vektor_cache', 'mattes');
+      await fsp.mkdir(mattesDir, { recursive: true });
+      const hash = crypto
+        .createHash('sha256')
+        .update(`${asset.path}|${clip.sourceInSec}|${clip.durationSec}|${args.threshold ?? 0.45}`)
+        .digest('hex')
+        .slice(0, 16);
+      const outPath = path.join(mattesDir, `matte_${hash}.mp4`);
+      if (!fs.existsSync(outPath)) {
+        await execFileAsync(
+          py,
+          [
+            script,
+            '--input', asset.path,
+            '--output', outPath,
+            '--ffmpeg', bins.ffmpeg,
+            '--start', String(clip.sourceInSec || 0),
+            '--duration', String(Math.min(60, (clip.durationSec || 5) * (clip.speed || 1))),
+            '--threshold', String(args.threshold ?? 0.45),
+          ],
+          { maxBuffer: 16 * 1024 * 1024 }
+        );
+      }
+      clip.subjectMattePath = outPath;
+      await writeProjectAtomic(abs, proj);
+      const reloadRes =
+        args.reloadInApp !== false
+          ? await patchTimelineInApp(proj, abs, `AI Subject Cutout on ${clip.id}`)
+          : null;
+      return { ok: true, clipId: clip.id, subjectMattePath: outPath, reloadRes };
+    }
+
+    case 'vektor_export_frame': {
+      const bins = getBinaries();
+      if (!bins.ffmpeg) throw new Error('ffmpeg.exe not found');
+      const srcAbs = path.isAbsolute(args.mediaPath)
+        ? args.mediaPath
+        : path.resolve(WORKSPACE, args.mediaPath);
+      const outAbs = path.isAbsolute(args.outputPath)
+        ? args.outputPath
+        : path.resolve(WORKSPACE, args.outputPath);
+      if (!fs.existsSync(srcAbs)) throw new Error(`Source media not found: ${srcAbs}`);
+      await fsp.mkdir(path.dirname(outAbs), { recursive: true });
+      const ffArgs = [
+        '-y', '-hide_banner', '-loglevel', 'error',
+        '-ss', String(Math.max(0, Number(args.timeSec ?? 0))),
+        '-i', srcAbs,
+        '-frames:v', '1',
+      ];
+      if (args.width && Number(args.width) >= 64) {
+        ffArgs.push('-vf', `scale=${Math.round(Number(args.width))}:-2:flags=lanczos`);
+      }
+      ffArgs.push(outAbs);
+      await execFileAsync(bins.ffmpeg, ffArgs);
+      return { ok: true, outputPath: outAbs, timeSec: Number(args.timeSec ?? 0) };
+    }
+
     default:
       throw new Error(`Unknown tool: ${name}`);
   }
@@ -5793,7 +6359,7 @@ process.stdin.on('data', async (chunk) => {
 
     try {
       if (method === 'initialize') {
-        sendResponse({ jsonrpc: '2.0', id, result: { protocolVersion: (params && params.protocolVersion) || '2024-11-05', capabilities: { tools: {} }, serverInfo: { name: 'vektor_studio', version: '0.5.0' } } });
+        sendResponse({ jsonrpc: '2.0', id, result: { protocolVersion: (params && params.protocolVersion) || '2024-11-05', capabilities: { tools: {} }, serverInfo: { name: 'vektor_studio', version: '0.6.0' } } });
       } else if (method === 'ping') {
         sendResponse({ jsonrpc: '2.0', id, result: {} });
       } else if (method === 'tools/list') {

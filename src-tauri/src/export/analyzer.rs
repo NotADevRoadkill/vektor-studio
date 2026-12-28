@@ -40,8 +40,12 @@ pub fn frame_to_sec(f: i64, fps: f64) -> f64 {
 pub fn is_default_transform(t: &ExportTransform) -> bool {
     t.x.abs() < 1e-4
         && t.y.abs() < 1e-4
+        && t.z.abs() < 1e-4
         && (t.scale - 1.0).abs() < 1e-4
         && t.rotation.abs() < 1e-4
+        && t.rot_x.abs() < 1e-4
+        && t.rot_y.abs() < 1e-4
+        && t.motion_blur.abs() < 1e-4
         && (t.opacity - 1.0).abs() < 1e-4
         && (t.blend_mode.is_empty() || t.blend_mode == "normal")
         && t.shake.abs() < 1e-4
@@ -78,6 +82,11 @@ pub fn is_clip_untouched(clip: &ExportClip) -> bool {
         && (clip.mask.shape.is_empty() || clip.mask.shape == "none")
         && !clip.audio_fx.is_active()
         && (clip.speed - 1.0).abs() < 1e-3
+        && clip.speed_ramp.len() < 2
+        && !clip.audio_reactive.iter().any(|a| a.enabled)
+        && clip.subject_matte_path.is_none()
+        && clip.kind != "model3d"
+        && clip.kind != "compound"
         && clip.transition_in.is_none()
         && clip.transition_out.is_none()
         && clip.fade_in_sec <= 0.01
@@ -97,6 +106,11 @@ fn is_clip_base_untouched(clip: &ExportClip) -> bool {
         && (clip.mask.shape.is_empty() || clip.mask.shape == "none")
         && !clip.audio_fx.is_active()
         && (clip.speed - 1.0).abs() < 1e-3
+        && clip.speed_ramp.len() < 2
+        && !clip.audio_reactive.iter().any(|a| a.enabled)
+        && clip.subject_matte_path.is_none()
+        && clip.kind != "model3d"
+        && clip.kind != "compound"
         && clip.transition_in.is_none()
         && clip.transition_out.is_none()
         && clip.fade_in_sec <= 0.01
@@ -466,6 +480,8 @@ mod tests {
             peaks_file: None,
             sprite_file: None,
             sprite_meta: None,
+            model_animations: None,
+            model_mesh_count: None,
         }
     }
 
@@ -496,6 +512,12 @@ mod tests {
             graphic: None,
             effect: None,
             effects: vec![],
+            model3d: None,
+            speed_ramp: vec![],
+            audio_reactive: vec![],
+            subject_matte_path: None,
+            compound_clips: vec![],
+            compound_tracks: vec![],
         }
     }
 
@@ -523,6 +545,9 @@ mod tests {
                     volume: 1.0,
                     pan: 0.0,
                     auto_silence_drop: false,
+                    duck_depth_db: None,
+                    duck_attack_sec: None,
+                    duck_release_sec: None,
                 },
                 ExportTrack {
                     id: "t1".into(),
@@ -534,6 +559,9 @@ mod tests {
                     volume: 1.0,
                     pan: 0.0,
                     auto_silence_drop: false,
+                    duck_depth_db: None,
+                    duck_attack_sec: None,
+                    duck_release_sec: None,
                 },
             ],
             clips,
@@ -622,6 +650,12 @@ mod tests {
             graphic: None,
             effect: None,
             effects: vec![],
+            model3d: None,
+            speed_ramp: vec![],
+            audio_reactive: vec![],
+            subject_matte_path: None,
+            compound_clips: vec![],
+            compound_tracks: vec![],
         };
         let req = base_req(vec![v1, title], 60.0);
         let segs = plan_smart_segments(&req, &reg);
@@ -634,5 +668,19 @@ mod tests {
         assert!(analysis.smart_render_eligible);
         assert!(analysis.clean_percent >= 94.0);
         assert!(analysis.estimated_speedup >= 15.0);
+    }
+
+    #[test]
+    fn perspective_3d_transform_disqualifies_lossless_copy_while_keeping_2d_clean() {
+        let mut reg = HashMap::new();
+        reg.insert("m1".into(), dummy_media("m1", "h264", 3840, 2160));
+        let clean = base_clip("c1", "m1", 0.0, 20.0);
+        let mut tilted = base_clip("c2", "m1", 20.0, 4.0);
+        tilted.transform.rot_y = 28.0;
+        let req = base_req(vec![clean, tilted], 24.0);
+        let res = analyze_lossless_eligibility(&req, &reg);
+        assert!(!res.eligible);
+        assert!(res.smart_render_eligible);
+        assert!(res.clean_percent >= 80.0);
     }
 }

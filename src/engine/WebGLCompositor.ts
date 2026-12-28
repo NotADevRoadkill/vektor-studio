@@ -1,5 +1,7 @@
 import { evaluateKeyframedValue } from '../state/editorStore';
 import { getCachedCubeLut } from '../lib/cubeLut';
+import { build25DLayerMvp, buildIdentityMvp, DEFAULT_FOV_DEG } from '../lib/math3d';
+import type { AudioReactiveDeltas } from '../lib/speedRamp';
 import {
   defaultCaptionStyle,
   type BackgroundFillMode,
@@ -35,8 +37,10 @@ export function emitScopeSample(sample: ScopeSample): void {
 
 export interface RenderLayer {
   clip: TimelineClip;
-  source: HTMLVideoElement | HTMLImageElement;
+  source: HTMLVideoElement | HTMLImageElement | HTMLCanvasElement;
+  matteSource?: HTMLVideoElement | HTMLImageElement | null;
   localTimeSec: number;
+  audioReactiveDelta?: AudioReactiveDeltas;
 }
 
 const VERT_SRC = `#version 300 es
@@ -44,33 +48,12 @@ precision highp float;
 layout(location = 0) in vec2 a_pos;
 layout(location = 1) in vec2 a_uv;
 
-uniform vec2 u_translate;
-uniform vec2 u_scale;
-uniform float u_rotation;
-uniform float u_canvasAspect;
-uniform float u_mediaAspect;
+uniform mat4 u_mvp;
 
 out vec2 v_uv;
 
 void main() {
-  // Fit media inside canvas aspect preserving proportions
-  vec2 fit = vec2(1.0, 1.0);
-  if (u_mediaAspect > u_canvasAspect) {
-    fit.y = u_canvasAspect / u_mediaAspect;
-  } else {
-    fit.x = u_mediaAspect / u_canvasAspect;
-  }
-
-  vec2 p = a_pos * fit * u_scale;
-  // Convert to aspect-corrected space for distortion-free rotation
-  p.x *= u_canvasAspect;
-  float c = cos(u_rotation);
-  float s = sin(u_rotation);
-  p = vec2(p.x * c - p.y * s, p.x * s + p.y * c);
-  p.x /= u_canvasAspect;
-
-  p += vec2(u_translate.x, -u_translate.y);
-  gl_Position = vec4(p, 0.0, 1.0);
+  gl_Position = u_mvp * vec4(a_pos, 0.0, 1.0);
   v_uv = a_uv;
 }
 `;
@@ -84,6 +67,10 @@ out vec4 outColor;
 uniform sampler2D u_tex;
 uniform mediump sampler3D u_lut3d;
 uniform int u_hasLut3d;
+uniform sampler2D u_maskTex;
+uniform sampler2D u_matteTex;
+uniform int u_hasMatte;
+uniform vec2 u_blurVel;
 uniform vec4 u_crop; // left, right, top, bottom
 uniform float u_opacity;
 
@@ -94,8 +81,8 @@ uniform float u_chromaSim;
 uniform float u_chromaSmooth;
 uniform float u_chromaSpill;
 
-// Feathered Shape Mask
-uniform int u_maskShape; // 0=none, 1=rect, 2=ellipse
+// Feathered Shape / Polygon Mask
+uniform int u_maskShape; // 0=none, 1=rect, 2=ellipse, 3=polygon
 uniform float u_maskRadius;
 uniform float u_maskFeather;
 uniform int u_maskInvert;
@@ -187,7 +174,18 @@ void main() {
   if (u_transType == 4 && uv.x > u_transProg) discard;
   if (u_transType == 5 && (1.0 - uv.x) > u_transProg) discard;
 
-  vec4 texel = texture(u_tex, uv);
+  // Optional 5-tap directional shutter-angle motion blur (0 cost when u_blurVel == 0)
+  vec4 texel;
+  if (dot(u_blurVel, u_blurVel) > 1e-7) {
+    texel =
+      texture(u_tex, clamp(uv - u_blurVel * 1.0, 0.0, 1.0)) * 0.12 +
+      texture(u_tex, clamp(uv - u_blurVel * 0.5, 0.0, 1.0)) * 0.22 +
+      texture(u_tex, uv) * 0.32 +
+      texture(u_tex, clamp(uv + u_blurVel * 0.5, 0.0, 1.0)) * 0.22 +
+      texture(u_tex, clamp(uv + u_blurVel * 1.0, 0.0, 1.0)) * 0.12;
+  } else {
+    texel = texture(u_tex, uv);
+  }
   vec3 col = texel.rgb;
 
   // Exposure
@@ -258,20 +256,31 @@ void main() {
     }
   }
 
-  // Single-pass Feathered Shape Mask (Rect / Ellipse)
+  // Single-pass Feathered Shape / Polygon Mask
   if (u_maskShape > 0) {
-    vec2 p = v_uv - 0.5;
-    float dMask = 0.0;
-    if (u_maskShape == 1) {
-      vec2 q = abs(p) - vec2(u_maskRadius);
-      dMask = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0);
+    float mAlpha = 1.0;
+    if (u_maskShape == 3) {
+      mAlpha = texture(u_maskTex, clamp(v_uv, 0.0, 1.0)).a;
     } else {
-      dMask = length(p) - u_maskRadius;
+      vec2 p = v_uv - 0.5;
+      float dMask = 0.0;
+      if (u_maskShape == 1) {
+        vec2 q = abs(p) - vec2(u_maskRadius);
+        dMask = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0);
+      } else {
+        dMask = length(p) - u_maskRadius;
+      }
+      float f = max(0.002, u_maskFeather);
+      mAlpha = 1.0 - smoothstep(-f, f, dMask);
     }
-    float f = max(0.002, u_maskFeather);
-    float mAlpha = 1.0 - smoothstep(-f, f, dMask);
     if (u_maskInvert == 1) mAlpha = 1.0 - mAlpha;
     alpha *= clamp(mAlpha, 0.0, 1.0);
+  }
+
+  // Optional AI Subject Cutout alpha matte
+  if (u_hasMatte == 1) {
+    float matte = texture(u_matteTex, clamp(uv, 0.0, 1.0)).r;
+    alpha *= clamp(matte, 0.0, 1.0);
   }
 
   // Dissolve / Dip transitions
@@ -364,6 +373,12 @@ export class WebGLCompositor {
   private layerUploadKeys: string[] = [];
   private overlayTex: WebGLTexture | null = null;
   private lut3dTex: WebGLTexture | null = null;
+  private maskTex: WebGLTexture | null = null;
+  private matteTex: WebGLTexture | null = null;
+  private maskCanvas: HTMLCanvasElement;
+  private maskCtx: CanvasRenderingContext2D | null;
+  private lastMaskSig = '';
+  private lastMatteKey = '';
   private uploadedLutKey = '';
   private scopeCanvas: HTMLCanvasElement;
   private scopeCtx: CanvasRenderingContext2D | null;
@@ -379,6 +394,10 @@ export class WebGLCompositor {
     this.overlayCanvas.width = 1280;
     this.overlayCanvas.height = 720;
     this.overlayCtx = this.overlayCanvas.getContext('2d');
+    this.maskCanvas = document.createElement('canvas');
+    this.maskCanvas.width = 320;
+    this.maskCanvas.height = 180;
+    this.maskCtx = this.maskCanvas.getContext('2d');
     this.scopeCanvas = document.createElement('canvas');
     this.scopeCanvas.width = SCOPE_W;
     this.scopeCanvas.height = SCOPE_H;
@@ -439,6 +458,14 @@ export class WebGLCompositor {
       this.layerUploadKeys.push('');
     }
     this.overlayTex = this.createTexture(gl);
+    this.maskTex = this.createTexture(gl);
+    this.matteTex = this.createTexture(gl);
+
+    // Seed 1x1 white pixels on mask/matte slots
+    gl.bindTexture(gl.TEXTURE_2D, this.maskTex);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([255, 255, 255, 255]));
+    gl.bindTexture(gl.TEXTURE_2D, this.matteTex);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([255, 255, 255, 255]));
 
     // Preallocate 1x1x1 dummy 3D LUT texture on unit 1
     const lutTex = gl.createTexture()!;
@@ -454,8 +481,9 @@ export class WebGLCompositor {
     gl.activeTexture(gl.TEXTURE0);
 
     const names = [
-      'u_translate', 'u_scale', 'u_rotation', 'u_canvasAspect', 'u_mediaAspect',
-      'u_tex', 'u_lut3d', 'u_hasLut3d', 'u_crop', 'u_opacity',
+      'u_mvp', 'u_blurVel',
+      'u_tex', 'u_lut3d', 'u_hasLut3d', 'u_maskTex', 'u_matteTex', 'u_hasMatte',
+      'u_crop', 'u_opacity',
       'u_chromaEnabled', 'u_chromaKeyRgb', 'u_chromaSim', 'u_chromaSmooth', 'u_chromaSpill',
       'u_maskShape', 'u_maskRadius', 'u_maskFeather', 'u_maskInvert',
       'u_exposure', 'u_contrast', 'u_saturation', 'u_vibrance',
@@ -584,15 +612,26 @@ export class WebGLCompositor {
     gl.useProgram(this.program);
     gl.bindVertexArray(this.vao);
     const canvasAspect = (projectWidth || 16) / Math.max(1, projectHeight || 9);
-    gl.uniform1f(this.uniforms.u_canvasAspect, canvasAspect);
     gl.uniform1i(this.uniforms.u_tex, 0);
     gl.uniform1i(this.uniforms.u_lut3d, 1);
+    gl.uniform1i(this.uniforms.u_maskTex, 2);
+    gl.uniform1i(this.uniforms.u_matteTex, 3);
 
-    // Composite video & image layers bottom-to-top
+    // Composite video, image & 3D-model layers bottom-to-top
     for (let i = 0; i < layers.length; i++) {
-      const { clip, source, localTimeSec } = layers[i];
-      const sw = source instanceof HTMLVideoElement ? source.videoWidth : source.naturalWidth;
-      const sh = source instanceof HTMLVideoElement ? source.videoHeight : source.naturalHeight;
+      const { clip, source, matteSource, localTimeSec, audioReactiveDelta } = layers[i];
+      const sw =
+        source instanceof HTMLVideoElement
+          ? source.videoWidth
+          : source instanceof HTMLImageElement
+            ? source.naturalWidth
+            : source.width;
+      const sh =
+        source instanceof HTMLVideoElement
+          ? source.videoHeight
+          : source instanceof HTMLImageElement
+            ? source.naturalHeight
+            : source.height;
       if (sw === 0 || sh === 0) continue;
 
       const slotIdx = i % this.layerTextures.length;
@@ -605,7 +644,9 @@ export class WebGLCompositor {
       const uploadKey =
         source instanceof HTMLImageElement
           ? `img:${source.src}:${sw}x${sh}`
-          : `vid:${source.src}:${Math.round(source.currentTime * 1000)}:${sw}x${sh}`;
+          : source instanceof HTMLVideoElement
+            ? `vid:${source.src}:${Math.round(source.currentTime * 1000)}:${sw}x${sh}`
+            : `cvs:${clip.id}:${Math.round(localTimeSec * 1000)}:${sw}x${sh}:${Date.now()}`;
       if (this.layerUploadKeys[slotIdx] !== uploadKey) {
         try {
           gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, source);
@@ -615,8 +656,9 @@ export class WebGLCompositor {
         }
       }
 
+      const ar = audioReactiveDelta;
       // Evaluate keyframed transform values + smooth or impact-burst comedic camera shake
-      const shakeAmt = Math.max(0, Math.min(1, clip.transform.shake ?? 0));
+      const shakeAmt = Math.max(0, Math.min(1, (clip.transform.shake ?? 0) + (ar?.shake ?? 0)));
       let shakeDx = 0;
       let shakeDy = 0;
       if (shakeAmt > 0.005) {
@@ -632,7 +674,8 @@ export class WebGLCompositor {
       }
       const txBase = evaluateKeyframedValue(clip, 'x', localTimeSec) + shakeDx;
       const tyBase = evaluateKeyframedValue(clip, 'y', localTimeSec) + shakeDy;
-      const scBase = evaluateKeyframedValue(clip, 'scale', localTimeSec);
+      const tzBase = evaluateKeyframedValue(clip, 'z', localTimeSec) + (ar?.z ?? 0);
+      const scBase = evaluateKeyframedValue(clip, 'scale', localTimeSec) * (1 + (ar?.scale ?? 0));
       let tx = txBase;
       let ty = tyBase;
       let sc = scBase;
@@ -650,9 +693,28 @@ export class WebGLCompositor {
         tx += kbX;
         ty += kbY;
       }
-      const rot = (evaluateKeyframedValue(clip, 'rotation', localTimeSec) * Math.PI) / 180;
+      const rotZDeg = evaluateKeyframedValue(clip, 'rotation', localTimeSec);
+      const rotXDeg = evaluateKeyframedValue(clip, 'rotX', localTimeSec);
+      const rotYDeg = evaluateKeyframedValue(clip, 'rotY', localTimeSec) + (ar?.rotY ?? 0);
+      const fovDeg = clip.transform.perspectiveFov ?? DEFAULT_FOV_DEG;
       const op = evaluateKeyframedValue(clip, 'opacity', localTimeSec);
       const mediaAspect = sw / Math.max(1, sh);
+
+      // Compute shutter-angle directional motion blur velocity from finite-difference keyframes
+      const mbStrength = Math.max(0, Math.min(1, clip.transform.motionBlur ?? 0));
+      let blurVx = 0;
+      let blurVy = 0;
+      if (mbStrength > 0.01) {
+        const dt = 1 / 60;
+        const prevT = Math.max(0, localTimeSec - dt);
+        const vx = evaluateKeyframedValue(clip, 'x', localTimeSec) - evaluateKeyframedValue(clip, 'x', prevT);
+        const vy = evaluateKeyframedValue(clip, 'y', localTimeSec) - evaluateKeyframedValue(clip, 'y', prevT);
+        const vRotY = (evaluateKeyframedValue(clip, 'rotY', localTimeSec) - evaluateKeyframedValue(clip, 'rotY', prevT)) * 0.004;
+        const vRotX = (evaluateKeyframedValue(clip, 'rotX', localTimeSec) - evaluateKeyframedValue(clip, 'rotX', prevT)) * 0.004;
+        const vScale = (evaluateKeyframedValue(clip, 'scale', localTimeSec) - evaluateKeyframedValue(clip, 'scale', prevT)) * 0.35;
+        blurVx = Math.max(-0.08, Math.min(0.08, (vx + vRotY + vScale) * mbStrength * 1.8));
+        blurVy = Math.max(-0.08, Math.min(0.08, (vy + vRotX) * mbStrength * 1.8));
+      }
 
       // Hardware Scissor Test for per-clip `viewportMask` (0% shader overhead, pixel-exact split-screen containment!)
       const vm = clip.transform.viewportMask;
@@ -670,25 +732,59 @@ export class WebGLCompositor {
       // Ambient blurred/dimmed cover fill behind mismatched aspect clips (e.g. 16:9 inside 9:16 Shorts)
       if (i === 0 && backgroundFill === 'blur' && Math.abs(mediaAspect - canvasAspect) > 0.08) {
         const coverScale = Math.max(mediaAspect / canvasAspect, canvasAspect / mediaAspect) * 1.08;
+        gl.disable(gl.CULL_FACE);
         this.applyBlendMode(gl, 'normal');
-        gl.uniform2f(this.uniforms.u_translate, 0, 0);
-        gl.uniform2f(this.uniforms.u_scale, coverScale, coverScale);
-        gl.uniform1f(this.uniforms.u_rotation, 0);
-        gl.uniform1f(this.uniforms.u_mediaAspect, mediaAspect);
+        const bgMvp = build25DLayerMvp({
+          tx: 0,
+          ty: 0,
+          tz: 0,
+          scale: coverScale,
+          rotXDeg: 0,
+          rotYDeg: 0,
+          rotZDeg: 0,
+          fovDeg: DEFAULT_FOV_DEG,
+          canvasAspect,
+          mediaAspect,
+        });
+        gl.uniformMatrix4fv(this.uniforms.u_mvp, false, bgMvp);
+        gl.uniform2f(this.uniforms.u_blurVel, 0, 0);
+        gl.uniform1i(this.uniforms.u_hasMatte, 0);
         gl.uniform4f(this.uniforms.u_crop, 0, 0, 0, 0);
         gl.uniform1f(this.uniforms.u_opacity, 0.45);
         this.bindColorUniforms(gl, { ...clip.color, exposure: clip.color.exposure - 0.35, vignette: Math.max(0.55, clip.color.vignette) });
-        this.bindChromaAndMaskUniforms(gl, undefined, undefined);
+        this.bindChromaAndMaskUniforms(gl, undefined, undefined, localTimeSec);
         gl.uniform1i(this.uniforms.u_transType, 0);
         gl.uniform1f(this.uniforms.u_transProg, 1.0);
         gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
       }
 
+      // 3D models already apply 3D camera/transform inside ThreeSceneRenderer, so composite full-frame
+      const mvp =
+        clip.kind === 'model3d'
+          ? buildIdentityMvp()
+          : build25DLayerMvp({
+              tx,
+              ty,
+              tz: tzBase,
+              scale: sc,
+              rotXDeg,
+              rotYDeg,
+              rotZDeg,
+              fovDeg,
+              canvasAspect,
+              mediaAspect,
+            });
+
+      if (clip.kind !== 'model3d' && clip.transform.backfaceCull) {
+        gl.enable(gl.CULL_FACE);
+        gl.cullFace(gl.BACK);
+      } else {
+        gl.disable(gl.CULL_FACE);
+      }
+
       this.applyBlendMode(gl, clip.transform.blendMode);
-      gl.uniform2f(this.uniforms.u_translate, tx, ty);
-      gl.uniform2f(this.uniforms.u_scale, sc, sc);
-      gl.uniform1f(this.uniforms.u_rotation, rot);
-      gl.uniform1f(this.uniforms.u_mediaAspect, mediaAspect);
+      gl.uniformMatrix4fv(this.uniforms.u_mvp, false, mvp);
+      gl.uniform2f(this.uniforms.u_blurVel, blurVx, blurVy);
       gl.uniform4f(
         this.uniforms.u_crop,
         clip.transform.cropLeft,
@@ -698,13 +794,37 @@ export class WebGLCompositor {
       );
       gl.uniform1f(this.uniforms.u_opacity, op);
 
+      // Optional AI Subject Cutout alpha matte upload
+      if (matteSource && this.matteTex) {
+        const mKey =
+          matteSource instanceof HTMLVideoElement
+            ? `mv:${matteSource.src}:${Math.round(matteSource.currentTime * 1000)}`
+            : `mi:${matteSource.src}`;
+        gl.activeTexture(gl.TEXTURE3);
+        gl.bindTexture(gl.TEXTURE_2D, this.matteTex);
+        if (this.lastMatteKey !== mKey) {
+          try {
+            gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, matteSource);
+            this.lastMatteKey = mKey;
+          } catch {
+            // fallback
+          }
+        }
+        gl.activeTexture(gl.TEXTURE0);
+        gl.uniform1i(this.uniforms.u_hasMatte, 1);
+      } else {
+        gl.uniform1i(this.uniforms.u_hasMatte, 0);
+      }
+
       // Merge any active Adjustment Layer color grades on top of this clip in a single pass!
-      let effectiveColor = clip.color;
+      let effectiveColor = ar?.exposure
+        ? { ...clip.color, exposure: clip.color.exposure + ar.exposure }
+        : clip.color;
       for (const adj of activeAdjustments) {
         effectiveColor = mergeAdjustmentGrade(effectiveColor, adj.color);
       }
       this.bindColorUniforms(gl, effectiveColor);
-      this.bindChromaAndMaskUniforms(gl, clip.chromaKey, clip.mask);
+      this.bindChromaAndMaskUniforms(gl, clip.chromaKey, clip.mask, localTimeSec);
 
       // Evaluate in/out transitions (keep outgoing clip opaque under same-track overlapping cross-dissolve so V1 never bleeds through!)
       const hasSameTrackNextOverlap = layers.some(
@@ -736,6 +856,7 @@ export class WebGLCompositor {
     }
 
     gl.disable(gl.SCISSOR_TEST);
+    gl.disable(gl.CULL_FACE);
 
     // Composite Native Graphics + Text Clips + Word-Level Viral Captions (dirty-flagged offscreen 2D canvas -> single GPU quad)
     if (activeGraphics.length > 0 || activeTextClips.length > 0 || activeCaptions.length > 0) {
@@ -797,7 +918,8 @@ export class WebGLCompositor {
   private bindChromaAndMaskUniforms(
     gl: WebGL2RenderingContext,
     chroma?: ChromaKeyConfig,
-    mask?: MaskConfig
+    mask?: MaskConfig,
+    localTimeSec = 0
   ) {
     if (chroma?.enabled) {
       const rgb = hexToRgb01(chroma.color);
@@ -810,12 +932,109 @@ export class WebGLCompositor {
       gl.uniform1i(this.uniforms.u_chromaEnabled, 0);
     }
 
-    const shapeCode = mask?.shape === 'rect' ? 1 : mask?.shape === 'ellipse' ? 2 : 0;
+    const shapeCode =
+      mask?.shape === 'rect'
+        ? 1
+        : mask?.shape === 'ellipse'
+          ? 2
+          : mask?.shape === 'polygon' && (mask.points?.length ?? 0) >= 3
+            ? 3
+            : 0;
     gl.uniform1i(this.uniforms.u_maskShape, shapeCode);
     if (shapeCode > 0 && mask) {
       gl.uniform1f(this.uniforms.u_maskRadius, mask.radius);
       gl.uniform1f(this.uniforms.u_maskFeather, mask.feather);
       gl.uniform1i(this.uniforms.u_maskInvert, mask.invert ? 1 : 0);
+
+      if (shapeCode === 3 && mask.points && this.maskCtx && this.maskTex) {
+        // Interpolate optional motion-tracked mask offset at localTimeSec
+        let dx = 0;
+        let dy = 0;
+        const offs = mask.trackOffsets;
+        if (offs && offs.length > 0) {
+          if (localTimeSec <= offs[0].timeOffsetSec) {
+            dx = offs[0].dx;
+            dy = offs[0].dy;
+          } else if (localTimeSec >= offs[offs.length - 1].timeOffsetSec) {
+            dx = offs[offs.length - 1].dx;
+            dy = offs[offs.length - 1].dy;
+          } else {
+            for (let k = 0; k < offs.length - 1; k++) {
+              if (localTimeSec >= offs[k].timeOffsetSec && localTimeSec <= offs[k + 1].timeOffsetSec) {
+                const span = Math.max(1e-5, offs[k + 1].timeOffsetSec - offs[k].timeOffsetSec);
+                const t = (localTimeSec - offs[k].timeOffsetSec) / span;
+                dx = offs[k].dx + (offs[k + 1].dx - offs[k].dx) * t;
+                dy = offs[k].dy + (offs[k + 1].dy - offs[k].dy) * t;
+                break;
+              }
+            }
+          }
+        }
+        const sig = `${mask.feather.toFixed(3)}:${dx.toFixed(3)}:${dy.toFixed(3)}:${mask.points
+          .map((p) => `${p.x.toFixed(3)},${p.y.toFixed(3)},${(p.cx1 ?? -1).toFixed(2)},${(p.cx2 ?? -1).toFixed(2)}`)
+          .join(';')}`;
+        if (this.lastMaskSig !== sig) {
+          this.lastMaskSig = sig;
+          const mw = this.maskCanvas.width;
+          const mh = this.maskCanvas.height;
+          const mctx = this.maskCtx;
+          mctx.clearRect(0, 0, mw, mh);
+          mctx.save();
+          const blurPx = Math.round(mask.feather * Math.min(mw, mh) * 0.45);
+          mctx.filter = blurPx > 0 ? `blur(${blurPx}px)` : 'none';
+          mctx.fillStyle = '#FFFFFF';
+          mctx.beginPath();
+          const pts = mask.points;
+          mctx.moveTo((pts[0].x + dx) * mw, (pts[0].y + dy) * mh);
+          for (let j = 1; j < pts.length; j++) {
+            const prev = pts[j - 1];
+            const cur = pts[j];
+            if (
+              prev.cx2 !== undefined &&
+              prev.cy2 !== undefined &&
+              cur.cx1 !== undefined &&
+              cur.cy1 !== undefined
+            ) {
+              mctx.bezierCurveTo(
+                (prev.cx2 + dx) * mw,
+                (prev.cy2 + dy) * mh,
+                (cur.cx1 + dx) * mw,
+                (cur.cy1 + dy) * mh,
+                (cur.x + dx) * mw,
+                (cur.y + dy) * mh
+              );
+            } else {
+              mctx.lineTo((cur.x + dx) * mw, (cur.y + dy) * mh);
+            }
+          }
+          const last = pts[pts.length - 1];
+          const first = pts[0];
+          if (
+            last.cx2 !== undefined &&
+            last.cy2 !== undefined &&
+            first.cx1 !== undefined &&
+            first.cy1 !== undefined
+          ) {
+            mctx.bezierCurveTo(
+              (last.cx2 + dx) * mw,
+              (last.cy2 + dy) * mh,
+              (first.cx1 + dx) * mw,
+              (first.cy1 + dy) * mh,
+              (first.x + dx) * mw,
+              (first.y + dy) * mh
+            );
+          } else {
+            mctx.closePath();
+          }
+          mctx.fill();
+          mctx.restore();
+
+          gl.activeTexture(gl.TEXTURE2);
+          gl.bindTexture(gl.TEXTURE_2D, this.maskTex);
+          gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, this.maskCanvas);
+          gl.activeTexture(gl.TEXTURE0);
+        }
+      }
     }
   }
 
@@ -1598,10 +1817,10 @@ export class WebGLCompositor {
     }
 
     this.applyBlendMode(gl, 'normal');
-    gl.uniform2f(this.uniforms.u_translate, 0, 0);
-    gl.uniform2f(this.uniforms.u_scale, 1, 1);
-    gl.uniform1f(this.uniforms.u_rotation, 0);
-    gl.uniform1f(this.uniforms.u_mediaAspect, canvasAspect);
+    gl.disable(gl.CULL_FACE);
+    gl.uniformMatrix4fv(this.uniforms.u_mvp, false, buildIdentityMvp());
+    gl.uniform2f(this.uniforms.u_blurVel, 0, 0);
+    gl.uniform1i(this.uniforms.u_hasMatte, 0);
     gl.uniform4f(this.uniforms.u_crop, 0, 0, 0, 0);
     gl.uniform1f(this.uniforms.u_opacity, 1);
     this.bindColorUniforms(gl, {
@@ -1619,10 +1838,22 @@ export class WebGLCompositor {
       gain: [0, 0, 0],
       lutId: 'none',
     });
-    this.bindChromaAndMaskUniforms(gl, undefined, undefined);
+    this.bindChromaAndMaskUniforms(gl, undefined, undefined, currentTimeSec);
     gl.uniform1i(this.uniforms.u_transType, 0);
     gl.uniform1f(this.uniforms.u_transProg, 1);
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+  }
+
+  /**
+   * Captures the currently composited WebGL2 canvas as a PNG or WebP Blob for graded still/thumbnail export.
+   */
+  async captureStillDataUrl(mime: 'image/png' | 'image/webp' = 'image/png', quality = 0.96): Promise<string | null> {
+    if (this.canvas.width === 0 || this.canvas.height === 0) return null;
+    try {
+      return this.canvas.toDataURL(mime, quality);
+    } catch {
+      return null;
+    }
   }
 
   dispose() {
@@ -1631,6 +1862,8 @@ export class WebGLCompositor {
     for (const t of this.layerTextures) gl.deleteTexture(t);
     if (this.overlayTex) gl.deleteTexture(this.overlayTex);
     if (this.lut3dTex) gl.deleteTexture(this.lut3dTex);
+    if (this.maskTex) gl.deleteTexture(this.maskTex);
+    if (this.matteTex) gl.deleteTexture(this.matteTex);
     if (this.program) gl.deleteProgram(this.program);
     if (this.vao) gl.deleteVertexArray(this.vao);
   }

@@ -35,6 +35,10 @@ pub struct MediaInfo {
     pub peaks_file: Option<String>,
     pub sprite_file: Option<String>,
     pub sprite_meta: Option<SpriteMeta>,
+    #[serde(default)]
+    pub model_animations: Option<Vec<String>>,
+    #[serde(default)]
+    pub model_mesh_count: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -282,6 +286,8 @@ pub fn parse_ffprobe_json(
         peaks_file: None,
         sprite_file: None,
         sprite_meta: None,
+        model_animations: None,
+        model_mesh_count: None,
     })
 }
 
@@ -294,6 +300,64 @@ pub async fn probe_media(ffprobe: &Path, media_path: &Path) -> VektorResult<Medi
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
         .map(|d| d.as_secs())
         .unwrap_or(0);
+
+    // Native glTF/GLB 3D model probing (bypass FFprobe!)
+    let ext_lower = media_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    if matches!(ext_lower.as_str(), "glb" | "gltf") {
+        let p_clone = media_path.to_path_buf();
+        let (anims, mesh_count, dur) = tokio::task::spawn_blocking(move || {
+            crate::export::render3d::gltf_scene::probe_gltf_metadata(&p_clone)
+        })
+        .await
+        .map_err(|e| VektorError::Internal(e.to_string()))??;
+
+        let mut hasher = Sha256::new();
+        hasher.update(media_path.to_string_lossy().as_bytes());
+        hasher.update(file_size.to_le_bytes());
+        hasher.update(modified_secs.to_le_bytes());
+        let content_hash = format!("{:x}", hasher.finalize())[..16].to_string();
+        let name = media_path
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| "Model.glb".to_string());
+
+        return Ok(MediaInfo {
+            id: format!("m_{}", &content_hash[..12]),
+            content_hash,
+            path: media_path.to_string_lossy().to_string(),
+            name,
+            media_type: "model3d".to_string(),
+            duration_sec: dur,
+            width: 1920,
+            height: 1080,
+            fps: 30.0,
+            video_codec: Some("gltf".to_string()),
+            pix_fmt: Some("rgba".to_string()),
+            bit_depth: 8,
+            bitrate_bps: 0,
+            file_size_bytes: file_size,
+            audio_codec: None,
+            audio_channels: 0,
+            sample_rate: 0,
+            has_video: true,
+            has_audio: false,
+            needs_proxy: false,
+            is_av1: false,
+            is_4k: false,
+            proxy_status: "none".to_string(),
+            proxy_progress: 0.0,
+            proxy_path: None,
+            peaks_file: None,
+            sprite_file: None,
+            sprite_meta: None,
+            model_animations: Some(anims),
+            model_mesh_count: Some(mesh_count),
+        });
+    }
 
     let output = silent_tokio_command(ffprobe, false)
         .args([

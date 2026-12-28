@@ -1,8 +1,10 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
+  Activity,
   Bookmark,
   Eye,
   EyeOff,
+  Layers,
   Lock,
   Magnet,
   Plus,
@@ -15,11 +17,13 @@ import {
   ZoomOut,
 } from 'lucide-react';
 import {
+  evaluateKeyframedValue,
   getTimelineDuration,
   useEditorStore,
 } from '../state/editorStore';
 import { assetCache } from '../engine/AssetCache';
 import { formatShortTime } from '../lib/formatters';
+import { syncClipsByAudio } from '../lib/tauriBridge';
 import {
   defaultColorGrade,
   defaultTransform,
@@ -78,6 +82,12 @@ export const TimelineCanvas: React.FC = () => {
   const selectClips = useEditorStore((s) => s.selectClips);
   const moveClip = useEditorStore((s) => s.moveClip);
   const moveClipsByDelta = useEditorStore((s) => s.moveClipsByDelta);
+  const curveEditorOpen = useEditorStore((s) => s.curveEditorOpen);
+  const setCurveEditorOpen = useEditorStore((s) => s.setCurveEditorOpen);
+  const setKeyframeValueAt = useEditorStore((s) => s.setKeyframeValueAt);
+  const groupSelectedIntoCompound = useEditorStore((s) => s.groupSelectedIntoCompound);
+  const unpackCompoundClip = useEditorStore((s) => s.unpackCompoundClip);
+  const showToast = useEditorStore((s) => s.showToast);
   const slipClip = useEditorStore((s) => s.slipClip);
   const detachAudioFromClip = useEditorStore((s) => s.detachAudioFromClip);
   const addAdjustmentLayer = useEditorStore((s) => s.addAdjustmentLayer);
@@ -286,6 +296,12 @@ export const TimelineCanvas: React.FC = () => {
       } else if (clip.kind === 'adjustment') {
         grad.addColorStop(0, '#4A3110');
         grad.addColorStop(1, '#2D1D08');
+      } else if (clip.kind === 'model3d') {
+        grad.addColorStop(0, '#0F3B4C');
+        grad.addColorStop(1, '#082330');
+      } else if (clip.kind === 'compound') {
+        grad.addColorStop(0, '#3C1E59');
+        grad.addColorStop(1, '#221036');
       } else {
         grad.addColorStop(0, '#172947');
         grad.addColorStop(1, '#101C31');
@@ -393,16 +409,40 @@ export const TimelineCanvas: React.FC = () => {
         }
       }
 
-      // Draggable Audio Volume Rubber-Band Line on Audio clips
+      // Draggable Audio Volume Rubber-Band Line / Keyframed Automation Curve on Audio clips
       if (clip.kind === 'audio') {
-        const volNorm = Math.max(0, Math.min(1, clip.volume / 2));
-        const lineY = y + ch - 4 - volNorm * (ch - 20);
-        ctx.strokeStyle = 'rgba(52, 211, 153, 0.9)';
-        ctx.lineWidth = 1.5;
-        ctx.beginPath();
-        ctx.moveTo(x + 2, lineY);
-        ctx.lineTo(x + cw - 2, lineY);
-        ctx.stroke();
+        const volKfs = clip.keyframes.volume;
+        ctx.strokeStyle = 'rgba(52, 211, 153, 0.92)';
+        ctx.lineWidth = 1.6;
+        if (volKfs && volKfs.length >= 2) {
+          ctx.beginPath();
+          const steps = Math.max(8, Math.min(96, Math.round(cw / 6)));
+          for (let sIdx = 0; sIdx <= steps; sIdx++) {
+            const lt = (sIdx / steps) * clip.durationSec;
+            const vNorm = Math.max(0, Math.min(1, evaluateKeyframedValue(clip, 'volume', lt) / 2));
+            const px = x + lt * pixelsPerSecond;
+            const py = y + ch - 4 - vNorm * (ch - 20);
+            if (sIdx === 0) ctx.moveTo(px, py);
+            else ctx.lineTo(px, py);
+          }
+          ctx.stroke();
+          ctx.fillStyle = '#34D399';
+          for (const kf of volKfs) {
+            const vNorm = Math.max(0, Math.min(1, kf.value / 2));
+            const px = x + kf.timeOffsetSec * pixelsPerSecond;
+            const py = y + ch - 4 - vNorm * (ch - 20);
+            ctx.beginPath();
+            ctx.arc(px, py, 3.2, 0, Math.PI * 2);
+            ctx.fill();
+          }
+        } else {
+          const volNorm = Math.max(0, Math.min(1, clip.volume / 2));
+          const lineY = y + ch - 4 - volNorm * (ch - 20);
+          ctx.beginPath();
+          ctx.moveTo(x + 2, lineY);
+          ctx.lineTo(x + cw - 2, lineY);
+          ctx.stroke();
+        }
       }
 
       // Top label strip
@@ -416,8 +456,14 @@ export const TimelineCanvas: React.FC = () => {
           dragRef.current?.kind === 'slip' && dragRef.current.clipId === clip.id
             ? ` · SLIP ${clip.sourceInSec.toFixed(2)}s`
             : '';
-        const badge =
-          clip.speed !== 1 ? ` [${clip.speed}x]` : asset?.proxyStatus === 'ready' ? ' · P' : '';
+        const tags: string[] = [];
+        if (clip.kind === 'model3d') tags.push('3D');
+        if (clip.kind === 'compound') tags.push('COMP');
+        if ((clip.speedRamp?.length ?? 0) >= 2) tags.push('RAMP');
+        else if (clip.speed !== 1) tags.push(`${clip.speed}x`);
+        if (clip.subjectMattePath) tags.push('AI');
+        if (asset?.proxyStatus === 'ready') tags.push('P');
+        const badge = tags.length > 0 ? ` [${tags.join('·')}]` : '';
         ctx.fillText(`${clip.name}${badge}${slipTxt}`, x + 7, y + 8.5, cw - 14);
       }
 
@@ -428,11 +474,15 @@ export const TimelineCanvas: React.FC = () => {
         ? '#FF5436'
         : clip.kind === 'audio'
           ? 'rgba(52, 211, 153, 0.42)'
-          : clip.kind === 'text'
-            ? 'rgba(167, 139, 250, 0.45)'
-            : clip.kind === 'adjustment'
-              ? 'rgba(245, 158, 11, 0.58)'
-              : 'rgba(96, 165, 250, 0.38)';
+          : clip.kind === 'model3d'
+            ? 'rgba(34, 211, 238, 0.65)'
+            : clip.kind === 'compound'
+              ? 'rgba(192, 132, 252, 0.68)'
+              : clip.kind === 'text'
+                ? 'rgba(167, 139, 250, 0.45)'
+                : clip.kind === 'adjustment'
+                  ? 'rgba(245, 158, 11, 0.58)'
+                  : 'rgba(96, 165, 250, 0.38)';
       ctx.lineWidth = isSelected ? 1.8 : 1;
       ctx.beginPath();
       ctx.roundRect(x + 0.5, y + 0.5, cw - 1, ch - 1, 5);
@@ -790,7 +840,11 @@ export const TimelineCanvas: React.FC = () => {
         const compatible =
           (clip.kind === 'audio' && hoveredTrack.kind === 'audio') ||
           (clip.kind === 'text' && hoveredTrack.kind === 'text') ||
-          ((clip.kind === 'video' || clip.kind === 'image' || clip.kind === 'adjustment') &&
+          ((clip.kind === 'video' ||
+            clip.kind === 'image' ||
+            clip.kind === 'adjustment' ||
+            clip.kind === 'model3d' ||
+            clip.kind === 'compound') &&
             hoveredTrack.kind === 'video');
         if (compatible) nextTrackId = hoveredTrack.id;
       }
@@ -943,6 +997,53 @@ export const TimelineCanvas: React.FC = () => {
             disabled: clip.kind !== 'video',
             onSelect: () => detachAudioFromClip(clip.id),
           },
+          {
+            id: 'vol-kf',
+            label: 'Add Volume Envelope Keyframe Here',
+            disabled: clip.kind !== 'audio' && clip.kind !== 'video',
+            onSelect: () => {
+              const lt = Math.max(0, Math.min(clip.durationSec, cursorSec - clip.startSec));
+              setKeyframeValueAt(clip.id, 'volume', lt, evaluateKeyframedValue(clip, 'volume', lt));
+              setCurveEditorOpen(true, 'volume');
+            },
+          },
+          {
+            id: 'sync-audio',
+            label: 'Auto-Sync to Primary V1 by Audio',
+            disabled: !clip.mediaId || clip.trackId === 'v1',
+            onSelect: async () => {
+              const refClip = clips.find((c) => c.trackId === 'v1' && c.mediaId);
+              if (!refClip?.mediaId || !clip.mediaId) {
+                showToast('Place a reference video/audio clip on V1 first');
+                return;
+              }
+              try {
+                const res = await syncClipsByAudio(refClip.mediaId, clip.mediaId);
+                const alignedStart = Math.max(0, refClip.startSec + res.offsetSec);
+                moveClip(clip.id, alignedStart, clip.trackId, true);
+                showToast(
+                  `Audio Synced (${res.offsetSec >= 0 ? '+' : ''}${res.offsetSec.toFixed(2)}s, ${Math.round(res.confidence * 100)}% match)`
+                );
+              } catch (err) {
+                showToast(`Audio sync failed: ${String(err)}`);
+              }
+            },
+          },
+          {
+            id: 'compound-group',
+            label: 'Group Selected into Compound Clip',
+            disabled: selectedClipIds.length < 2,
+            onSelect: () => groupSelectedIntoCompound(),
+          },
+          ...(clip.kind === 'compound'
+            ? [
+                {
+                  id: 'compound-unpack',
+                  label: 'Unpack Compound Clip',
+                  onSelect: () => unpackCompoundClip(clip.id),
+                },
+              ]
+            : []),
           {
             id: 'mute',
             label: clip.muted ? 'Unmute Clip Audio' : 'Mute Clip Audio',
@@ -1110,6 +1211,23 @@ export const TimelineCanvas: React.FC = () => {
           >
             <Bookmark size={13} />
             Marker
+          </button>
+          <button
+            className={`icon-btn ${curveEditorOpen ? 'active-cyan' : ''}`}
+            onClick={() => setCurveEditorOpen(!curveEditorOpen)}
+            title="Toggle Bezier Keyframe & Speed Ramp Curve Editor"
+          >
+            <Activity size={13} />
+            Curves
+          </button>
+          <button
+            className="icon-btn"
+            disabled={selectedClipIds.length < 2}
+            onClick={() => groupSelectedIntoCompound()}
+            title="Group Selected Clips into Compound Clip"
+          >
+            <Layers size={13} />
+            Group
           </button>
           <span style={{ width: 1, height: 16, background: 'var(--border-subtle)', margin: '0 4px' }} />
           <button className="icon-btn" onClick={() => addTrack('video')} title="Add Video Track">

@@ -1,3 +1,4 @@
+import { evaluateKeyframedValue } from '../state/editorStore';
 import type { TimelineClip, Track } from '../types/project';
 
 interface RoutedNode {
@@ -134,11 +135,19 @@ export class AudioEngine {
       envelope *= Math.max(0, rem / clip.fadeOutSec);
     }
 
+    const keyframedVol = evaluateKeyframedValue(clip, 'volume', localTimeSec);
+    const keyframedPan = evaluateKeyframedValue(clip, 'pan', localTimeSec);
     const targetGain = muted
       ? 0
-      : Math.max(0, Math.min(2.5, clip.volume * (track?.volume ?? 1) * envelope * duckFactor));
-    nodes.gain.gain.setTargetAtTime(targetGain, ctx.currentTime, duckFactor < 0.99 ? 0.008 : 0.015);
-    nodes.pan.pan.setTargetAtTime(Math.max(-1, Math.min(1, track?.pan ?? 0)), ctx.currentTime, 0.02);
+      : Math.max(0, Math.min(2.5, keyframedVol * (track?.volume ?? 1) * envelope * duckFactor));
+    const attackTc = Math.max(0.005, (track?.duckAttackSec ?? 0.08) * 0.25);
+    const releaseTc = Math.max(0.015, (track?.duckReleaseSec ?? 0.35) * 0.2);
+    nodes.gain.gain.setTargetAtTime(targetGain, ctx.currentTime, duckFactor < 0.99 ? attackTc : releaseTc);
+    nodes.pan.pan.setTargetAtTime(
+      Math.max(-1, Math.min(1, (track?.pan ?? 0) + keyframedPan)),
+      ctx.currentTime,
+      0.02
+    );
   }
 
   sampleLevels(isPlaying: boolean): StereoMeterLevels {

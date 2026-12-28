@@ -4,10 +4,10 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 use vektor_lib::export::types::{
-    ExportAudioFx, ExportCaption, ExportCaptionStyle, ExportChromaKey, ExportClip,
-    ExportClipEffect, ExportColorGrade, ExportEffectConfig, ExportGraphicConfig, ExportKenBurns,
-    ExportKeyframes, ExportMask, ExportRequest, ExportTextStyle, ExportTrack, ExportTransform,
-    ExportTransition,
+    ExportAudioFx, ExportAudioReactiveBinding, ExportCaption, ExportCaptionStyle, ExportChromaKey,
+    ExportClip, ExportClipEffect, ExportColorGrade, ExportEffectConfig, ExportGraphicConfig,
+    ExportKenBurns, ExportKeyframes, ExportMask, ExportModel3DConfig, ExportRequest,
+    ExportSpeedRampPoint, ExportTextStyle, ExportTrack, ExportTransform, ExportTransition,
 };
 use vektor_lib::export::{analyze_lossless_eligibility, run_export_with_handle, ExportController};
 use vektor_lib::ffmpeg::{FfmpegBinaries, MediaInfo};
@@ -82,6 +82,18 @@ struct ProjectClip {
     effect: Option<ExportEffectConfig>,
     #[serde(default)]
     effects: Vec<ExportClipEffect>,
+    #[serde(default)]
+    model3d: Option<ExportModel3DConfig>,
+    #[serde(default)]
+    speed_ramp: Vec<ExportSpeedRampPoint>,
+    #[serde(default)]
+    audio_reactive: Vec<ExportAudioReactiveBinding>,
+    #[serde(default)]
+    subject_matte_path: Option<String>,
+    #[serde(default)]
+    compound_clips: Vec<ExportClip>,
+    #[serde(default)]
+    compound_tracks: Vec<ExportTrack>,
 }
 
 fn compute_audit_dimensions(src_w: u32, src_h: u32) -> (u32, u32) {
@@ -236,6 +248,12 @@ async fn main() {
                 graphic: c.graphic,
                 effect: c.effect,
                 effects: c.effects,
+                model3d: c.model3d,
+                speed_ramp: c.speed_ramp,
+                audio_reactive: c.audio_reactive,
+                subject_matte_path: c.subject_matte_path,
+                compound_clips: c.compound_clips,
+                compound_tracks: c.compound_tracks,
             }
         })
         .collect();

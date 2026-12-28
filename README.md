@@ -1,10 +1,18 @@
-# Vektor Studio — Hyperoptimized 4K Video Editor & MCP Server
+# Vektor Studio v0.6.0 — Hyperoptimized 4K & 3D Video Editor & MCP Server
 
-Native **Rust (Tauri v2 + WebView2)** + **WebGL2 GPU Compositor** + **Portable AMD AMF/D3D11VA FFmpeg** non-linear video editor and **33-tool Model Context Protocol (MCP) server** engineered for **AMD Ryzen 3 5300U (4C/8T, Vega 6 VCN 2.0, 512 MB UMA)** and **8 GB RAM**.
+Native **Rust (Tauri v2 + WebView2 + `wgpu`)** + **WebGL2 / Lazy Three.js GPU Compositor** + **Portable AMD AMF/D3D11VA FFmpeg** non-linear video editor and **40-tool Model Context Protocol (MCP) server** engineered for **AMD Ryzen 3 5300U (4C/8T, Vega 6 VCN 2.0, 512 MB UMA)** and **8 GB RAM**.
+
+> See [CHANGELOG.md](CHANGELOG.md) for the full **v0.6.0** release notes, architecture details, and verification summary.
 
 ---
 
 ## Key Capabilities & Hardware Optimizations
+
+- **2.5D Layer Space, Virtual Camera, Motion Blur & `.glb`/`.gltf` 3D Compositing**: Per-clip `z`, `rotX`/`rotY`/`rotation`, perspective FOV, backface culling, 5-tap directional shutter-angle motion blur, and `.glb`/`.gltf` 3D model overlays with PBR lighting & animations—previewed live via WebGL2 + lazy Three.js (1024px texture clamp & critical-memory purge) and exported headlessly via native Rust `wgpu` (DX12/Vulkan/WARP) with exact preview-to-export parity.
+- **Speed Ramps, Cubic Bezier Curve Editor & Audio-Reactive Motion**: Collapsible curve drawer for Bezier keyframe handles & piecewise speed ramps (`Hero Ramp`, `Bullet Time`, `Hype Flash`), plus beat/peak-driven audio-reactive transforms baked from cached `VKPK` peaks.
+- **Tracked Polygon/Bezier Masks & AI Subject Cutout**: Interactive viewport vertex masks and offline MediaPipe person segmentation (`tools/segment_subject.py`) for placing text, graphics, or 3D models behind a subject without a green screen.
+- **Creator Timeline & Audio Automation**: Transcript-based word deletion ripple-cuts, one-click Auto Jump-Cut silence removal, Compound Clips, reusable Motion Presets, `<25 ms` `VKPK` cross-correlation Audio Sync, keyframed volume automation rubber-bands, sidechain ducking, and Vocal/Music stem separation.
+- **Live MCP Timeline Sync, Auto-Reframe 9:16 & Graded Still Export**: Authenticated `POST /api/patch-timeline` live co-editing with full Undo/Redo, one-click face-tracked 16:9 → 9:16 Auto-Reframe, and direct PNG/WebP graded thumbnail export.
 
 - **Zero-Copy File Ingestion**: Native Tauri file dialogs & OS drag-and-drop pass disk paths directly to Rust; an embedded `axum` HTTP `206 Partial Content` range server streams 256 KB chunks directly to WebView2's D3D11VA hardware decoder.
 - **Strict LRU Decoder Pool**: Hard-capped at **3 active `<video>` decoders** (auto-drops to **2** under critical memory pressure `< 400 MB` free RAM) so 512 MB UMA VRAM is never exhausted.
@@ -59,14 +67,14 @@ Add `vektor_studio` to your client's MCP configuration, pointing to your local c
 
 > **Automatic discovery:** `VEKTOR_WORKSPACE` is optional. When omitted, the server automatically locates your checkout or installed Vektor binaries via the script directory, `%LOCALAPPDATA%\com.vektor.studio\runtime.json` (written whenever `vektor.exe` runs), the current working directory, or standard install folders (`%LOCALAPPDATA%\Vektor`, `C:\Program Files\Vektor`).
 
-### Available MCP Tools (33)
+### Available MCP Tools (40)
 
 | Category | Tools |
 | --- | --- |
-| **Status, Media & Live App** | `vektor_status`, `vektor_open_in_app`, `vektor_probe_media`, `vektor_inspect_project`, `vektor_extract_freeze_frame` |
-| **Project & Timeline Authoring** | `vektor_create_project`, `vektor_set_sequence`, `vektor_apply_timeline` (atomic batch replace/patch + word-timing sync + safe-zone lint), `vektor_add_clip`, `vektor_update_clip`, `vektor_delete_clip`, `vektor_set_keyframes`, `vektor_setup_splitscreen`, `vektor_apply_clip_style` |
-| **Graphics & 2D Motion Tracking** | `vektor_add_graphic` (`pill-badge`, `lower-third-pill`, `freeze-callout`, `seam-divider`), `vektor_track_motion` (`hand`, `face`, `box` with One-Euro smoothing & RDP keyframe baking) |
-| **Audio, SFX, BGM & Dialogue** | `vektor_clean_dialogue` (crash-safe 3-pass isolated `arnndn` + `adeclick` + room de-box + vocal presence), `vektor_analyze_beats`, `vektor_detect_silence`, `vektor_list_sfx`, `vektor_add_sfx`, `vektor_list_bgm`, `vektor_add_bgm` |
+| **Status, Media & Live App** | `vektor_status`, `vektor_open_in_app`, `vektor_probe_media`, `vektor_inspect_project`, `vektor_extract_freeze_frame`, `vektor_export_frame` |
+| **Project, 3D & Timeline Authoring** | `vektor_create_project`, `vektor_set_sequence`, `vektor_apply_timeline` (atomic batch replace/patch + word-timing sync + safe-zone lint), `vektor_add_clip`, `vektor_update_clip` (2.5D/3D/motionBlur/speedRamp/audioReactive + live Undo sync), `vektor_delete_clip`, `vektor_set_keyframes` (`x`/`y`/`z`/`scale`/`rotation`/`rotX`/`rotY`/`opacity`/`volume`/`pan` + cubic `bezier`), `vektor_add_3d_model` (`.glb`/`.gltf`), `vektor_apply_preset`, `vektor_auto_reframe` (16:9→9:16), `vektor_jump_cut_silences`, `vektor_setup_splitscreen`, `vektor_apply_clip_style` |
+| **Graphics, AI Cutout & Tracking** | `vektor_add_graphic` (`pill-badge`, `lower-third-pill`, `freeze-callout`, `seam-divider`), `vektor_track_motion` (`hand`, `face`, `box` with One-Euro smoothing & RDP keyframe baking), `vektor_segment_subject` (offline AI person cutout matte) |
+| **Audio, Sync, SFX, BGM & Dialogue** | `vektor_clean_dialogue` (crash-safe 3-pass isolated `arnndn` + `adeclick` + room de-box + vocal presence), `vektor_sync_audio`, `vektor_analyze_beats`, `vektor_detect_silence`, `vektor_list_sfx`, `vektor_add_sfx`, `vektor_list_bgm`, `vektor_add_bgm` |
 | **VOD Clipping, Captions & Publish** | `vektor_fetch_vod_info`, `vektor_download_section` (AV1-blocked, original-audio-guarded, ≤10ms PTS sync), `vektor_find_highlights`, `vektor_auto_caption`, `vektor_set_captions`, `vektor_publish_prep` |
 | **Rendering & Deterministic QC** | `vektor_render_project` (supports `async: true` for long-form renders, aspect-aware `profile: "audit"`, `audioMode: "passthrough" \| "encode" \| "loudnorm"`), `vektor_render_status` (progress/FPS/ETA & process-tree `cancel`), `vektor_preflight_qc` (streaming `ebur128` LUFS/True Peak + BT.709 VUI + cut-drift + white-clip check), `vektor_contact_sheet` (labeled grid with 9:16 & 16:9 YouTube safe-zone guides) |
 

@@ -8,10 +8,12 @@ import {
   defaultDividerGraphic,
   defaultLowerThirdGraphic,
   defaultMask,
+  defaultModel3DConfig,
   defaultPillGraphic,
   defaultTextStyle,
   defaultTransform,
   type AudioFxConfig,
+  type AudioReactiveBinding,
   type BackgroundFillMode,
   type BootstrapInfo,
   type CaptionCue,
@@ -30,15 +32,19 @@ import {
   type KeyframableProperty,
   type MaskConfig,
   type MediaAsset,
+  type Model3DConfig,
+  type MotionPreset,
   type PreviewScale,
   type ProjectFile,
   type ProxyMode,
+  type SpeedRampPoint,
   type SystemTelemetry,
   type TextOverlayStyle,
   type TimelineClip,
   type TimelineMarker,
   type Track,
 } from '../types/project';
+import { evaluateEasing } from '../lib/speedRamp';
 
 const MAX_HISTORY = 100;
 
@@ -117,6 +123,11 @@ export interface EditorState {
   trackPreviewPath: Array<{ t: number; u: number; v: number }> | null;
   trackingBusy: boolean;
   trackingStatus: string | null;
+
+  // v0.6.0 Studio Panels & Interactive Modes
+  curveEditorOpen: boolean;
+  curveEditorProp: KeyframableProperty | 'speedRamp';
+  maskEditActive: boolean;
 
   // Undo/Redo & Clipboard
   past: TimelineSnapshot[];
@@ -206,6 +217,29 @@ export interface EditorState {
     tr: ClipTransition | null
   ) => void;
   toggleKeyframe: (clipId: string, prop: KeyframableProperty, easing?: EasingKind) => void;
+  updateKeyframe: (clipId: string, prop: KeyframableProperty, kfId: string, patch: Partial<Keyframe>) => void;
+  setKeyframeValueAt: (clipId: string, prop: KeyframableProperty, timeOffsetSec: number, value: number, easing?: EasingKind) => void;
+  deleteKeyframe: (clipId: string, prop: KeyframableProperty, kfId: string) => void;
+  updateClipModel3D: (clipId: string, patch: Partial<Model3DConfig>, commitHistory?: boolean) => void;
+  setClipSpeedRamp: (clipId: string, points: SpeedRampPoint[], commitHistory?: boolean) => void;
+  setClipAudioReactive: (clipId: string, bindings: AudioReactiveBinding[], commitHistory?: boolean) => void;
+  setClipSubjectMatte: (clipId: string, mattePath: string | null) => void;
+  applyMotionPresetToClip: (clipId: string, preset: MotionPreset) => void;
+  rippleDeleteRange: (startSec: number, endSec: number) => void;
+  groupSelectedIntoCompound: () => void;
+  unpackCompoundClip: (clipId: string) => void;
+  applyLiveTimelinePatch: (patch: {
+    tracks?: Track[];
+    clips?: TimelineClip[];
+    captions?: CaptionCue[];
+    markers?: TimelineMarker[];
+    width?: number;
+    height?: number;
+    fps?: number;
+    label?: string;
+  }) => void;
+  setCurveEditorOpen: (open: boolean, prop?: KeyframableProperty | 'speedRamp') => void;
+  setMaskEditActive: (active: boolean) => void;
   setTrackPickerActive: (active: boolean) => void;
   setTrackInitBox: (box: { x: number; y: number; w: number; h: number } | null) => void;
   setTrackPreviewPath: (path: Array<{ t: number; u: number; v: number }> | null) => void;
@@ -304,7 +338,20 @@ export function evaluateKeyframedValue(
   localTimeSec: number
 ): number {
   const kfs = clip.keyframes[prop];
-  const baseVal = clip.transform[prop];
+  let baseVal: number;
+  if (prop === 'volume') {
+    baseVal = clip.volume ?? 1;
+  } else if (prop === 'pan') {
+    baseVal = 0;
+  } else if (prop === 'z') {
+    baseVal = clip.transform.z ?? 0;
+  } else if (prop === 'rotX') {
+    baseVal = clip.transform.rotX ?? 0;
+  } else if (prop === 'rotY') {
+    baseVal = clip.transform.rotY ?? 0;
+  } else {
+    baseVal = clip.transform[prop];
+  }
   if (!kfs || kfs.length === 0) return baseVal;
   const len = kfs.length;
   if (len === 1) return kfs[0].value;
@@ -340,16 +387,8 @@ export function evaluateKeyframedValue(
   const a = arr[lo];
   const b = arr[lo + 1];
   const span = Math.max(1e-5, b.timeOffsetSec - a.timeOffsetSec);
-  let t = (localTimeSec - a.timeOffsetSec) / span;
-  if (b.easing === 'easeInOut') {
-    t = t < 0.5 ? 2 * t * t : 1 - Math.pow(-2 * t + 2, 2) / 2;
-  } else if (b.easing === 'easeOut') {
-    t = 1 - Math.pow(1 - t, 3);
-  } else if (b.easing === 'easeOutBack') {
-    const c1 = 1.70158;
-    const c3 = c1 + 1;
-    t = 1 + c3 * Math.pow(t - 1, 3) + c1 * Math.pow(t - 1, 2);
-  }
+  const rawT = (localTimeSec - a.timeOffsetSec) / span;
+  const t = evaluateEasing(rawT, b.easing, b.bezier);
   return a.value + (b.value - a.value) * t;
 }
 
@@ -431,6 +470,10 @@ export const useEditorStore = create<EditorState>((set, get) => ({
   trackPreviewPath: null,
   trackingBusy: false,
   trackingStatus: null,
+
+  curveEditorOpen: false,
+  curveEditorProp: 'scale',
+  maskEditActive: false,
 
   past: [],
   future: [],
@@ -739,8 +782,14 @@ export const useEditorStore = create<EditorState>((set, get) => ({
     const asset = s.media.find((m) => m.id === mediaId);
     if (!asset) return;
 
+    const hasV2 = s.tracks.some((t) => t.id === 'v2');
     const trackId =
-      targetTrackId ?? (asset.mediaType === 'audio' ? 'a1' : 'v1');
+      targetTrackId ??
+      (asset.mediaType === 'audio'
+        ? 'a1'
+        : asset.mediaType === 'model3d' && hasV2
+          ? 'v2'
+          : 'v1');
     const trackClips = s.clips.filter((c) => c.trackId === trackId);
     const tail = trackClips.reduce((m, c) => Math.max(m, c.startSec + c.durationSec), 0);
     const insertStart = startSec !== undefined ? Math.max(0, startSec) : tail;
@@ -748,7 +797,14 @@ export const useEditorStore = create<EditorState>((set, get) => ({
     // Auto-match sequence resolution/fps on first video clip
     const isFirstVideo = s.clips.filter((c) => c.kind === 'video').length === 0 && asset.mediaType === 'video';
 
-    const isImage = asset.mediaType === 'image';
+    const isImageOr3D = asset.mediaType === 'image' || asset.mediaType === 'model3d';
+    const modelCfg =
+      asset.mediaType === 'model3d'
+        ? {
+            ...defaultModel3DConfig(),
+            animationName: asset.modelAnimations?.[0] ?? null,
+          }
+        : null;
     const newClip: TimelineClip = {
       id: uid('clip'),
       trackId,
@@ -756,9 +812,9 @@ export const useEditorStore = create<EditorState>((set, get) => ({
       kind: asset.mediaType,
       name: asset.name,
       startSec: insertStart,
-      durationSec: Math.max(0.25, asset.durationSec),
+      durationSec: Math.max(0.25, asset.durationSec || 5),
       sourceInSec: 0,
-      sourceDurationSec: isImage ? 86400 : Math.max(0.25, asset.durationSec),
+      sourceDurationSec: isImageOr3D ? 86400 : Math.max(0.25, asset.durationSec),
       speed: 1,
       volume: 1,
       muted: false,
@@ -771,6 +827,7 @@ export const useEditorStore = create<EditorState>((set, get) => ({
       transitionIn: null,
       transitionOut: null,
       text: null,
+      model3d: modelCfg,
     };
 
     const nextClips = [...s.clips, newClip];
@@ -1292,14 +1349,15 @@ export const useEditorStore = create<EditorState>((set, get) => ({
         // If a modified property already has keyframes, update/insert keyframe at playhead
         const nextKfs = { ...c.keyframes };
         const localT = Math.max(0, Math.min(c.durationSec, s.currentTimeSec - c.startSec));
-        for (const prop of ['x', 'y', 'scale', 'rotation', 'opacity'] as KeyframableProperty[]) {
-          if (patch[prop] !== undefined && nextKfs[prop] && nextKfs[prop]!.length > 0) {
+        for (const prop of ['x', 'y', 'z', 'scale', 'rotation', 'rotX', 'rotY', 'opacity'] as const) {
+          const val = patch[prop];
+          if (val !== undefined && nextKfs[prop] && nextKfs[prop]!.length > 0) {
             const list = [...nextKfs[prop]!];
             const existingIdx = list.findIndex((k) => Math.abs(k.timeOffsetSec - localT) < 0.05);
             if (existingIdx >= 0) {
-              list[existingIdx] = { ...list[existingIdx], value: patch[prop]! };
+              list[existingIdx] = { ...list[existingIdx], value: val };
             } else {
-              list.push({ id: uid('kf'), timeOffsetSec: localT, value: patch[prop]!, easing: 'easeInOut' });
+              list.push({ id: uid('kf'), timeOffsetSec: localT, value: val, easing: 'easeInOut' });
             }
             nextKfs[prop] = list;
           }
@@ -1448,6 +1506,7 @@ export const useEditorStore = create<EditorState>((set, get) => ({
       return {
         past: [...s.past.slice(-(MAX_HISTORY - 1)), snapshotOf(s)],
         future: [],
+        revision: s.revision + 1,
         clips: s.clips.map((c) =>
           c.id === clipId
             ? { ...c, keyframes: { ...c.keyframes, [prop]: nextList } }
@@ -1455,6 +1514,325 @@ export const useEditorStore = create<EditorState>((set, get) => ({
         ),
       };
     }),
+
+  updateKeyframe: (clipId, prop, kfId, patch) =>
+    set((s) => ({
+      past: [...s.past.slice(-(MAX_HISTORY - 1)), snapshotOf(s)],
+      future: [],
+      revision: s.revision + 1,
+      clips: s.clips.map((c) => {
+        if (c.id !== clipId) return c;
+        const list = (c.keyframes[prop] ?? [])
+          .map((k) => (k.id === kfId ? { ...k, ...patch } : k))
+          .sort((a, b) => a.timeOffsetSec - b.timeOffsetSec);
+        return { ...c, keyframes: { ...c.keyframes, [prop]: list } };
+      }),
+    })),
+
+  setKeyframeValueAt: (clipId, prop, timeOffsetSec, value, easing = 'easeInOut') =>
+    set((s) => ({
+      past: [...s.past.slice(-(MAX_HISTORY - 1)), snapshotOf(s)],
+      future: [],
+      revision: s.revision + 1,
+      clips: s.clips.map((c) => {
+        if (c.id !== clipId) return c;
+        const clampedT = Math.max(0, Math.min(c.durationSec, timeOffsetSec));
+        const list = [...(c.keyframes[prop] ?? [])];
+        const idx = list.findIndex((k) => Math.abs(k.timeOffsetSec - clampedT) < 0.05);
+        if (idx >= 0) {
+          list[idx] = { ...list[idx], value, easing };
+        } else {
+          list.push({ id: uid('kf'), timeOffsetSec: clampedT, value, easing });
+        }
+        list.sort((a, b) => a.timeOffsetSec - b.timeOffsetSec);
+        return { ...c, keyframes: { ...c.keyframes, [prop]: list } };
+      }),
+    })),
+
+  deleteKeyframe: (clipId, prop, kfId) =>
+    set((s) => ({
+      past: [...s.past.slice(-(MAX_HISTORY - 1)), snapshotOf(s)],
+      future: [],
+      revision: s.revision + 1,
+      clips: s.clips.map((c) => {
+        if (c.id !== clipId) return c;
+        const list = (c.keyframes[prop] ?? []).filter((k) => k.id !== kfId);
+        return { ...c, keyframes: { ...c.keyframes, [prop]: list } };
+      }),
+    })),
+
+  updateClipModel3D: (clipId, patch, commitHistory = false) =>
+    set((s) => ({
+      past: commitHistory ? [...s.past.slice(-(MAX_HISTORY - 1)), snapshotOf(s)] : s.past,
+      future: commitHistory ? [] : s.future,
+      revision: commitHistory ? s.revision + 1 : s.revision,
+      clips: s.clips.map((c) =>
+        c.id === clipId
+          ? { ...c, model3d: { ...(c.model3d ?? defaultModel3DConfig()), ...patch } }
+          : c
+      ),
+    })),
+
+  setClipSpeedRamp: (clipId, points, commitHistory = true) =>
+    set((s) => ({
+      past: commitHistory ? [...s.past.slice(-(MAX_HISTORY - 1)), snapshotOf(s)] : s.past,
+      future: commitHistory ? [] : s.future,
+      revision: s.revision + 1,
+      clips: s.clips.map((c) =>
+        c.id === clipId
+          ? { ...c, speedRamp: [...points].sort((a, b) => a.timeOffsetSec - b.timeOffsetSec) }
+          : c
+      ),
+    })),
+
+  setClipAudioReactive: (clipId, bindings, commitHistory = true) =>
+    set((s) => ({
+      past: commitHistory ? [...s.past.slice(-(MAX_HISTORY - 1)), snapshotOf(s)] : s.past,
+      future: commitHistory ? [] : s.future,
+      revision: s.revision + 1,
+      clips: s.clips.map((c) => (c.id === clipId ? { ...c, audioReactive: bindings } : c)),
+    })),
+
+  setClipSubjectMatte: (clipId, mattePath) =>
+    set((s) => ({
+      past: [...s.past.slice(-(MAX_HISTORY - 1)), snapshotOf(s)],
+      future: [],
+      revision: s.revision + 1,
+      clips: s.clips.map((c) =>
+        c.id === clipId ? { ...c, subjectMattePath: mattePath } : c
+      ),
+    })),
+
+  applyMotionPresetToClip: (clipId, preset) =>
+    set((s) => ({
+      past: [...s.past.slice(-(MAX_HISTORY - 1)), snapshotOf(s)],
+      future: [],
+      revision: s.revision + 1,
+      clips: s.clips.map((c) => {
+        if (c.id !== clipId) return c;
+        return {
+          ...c,
+          transform: preset.transform ? { ...c.transform, ...preset.transform } : c.transform,
+          color: preset.color ? { ...c.color, ...preset.color } : c.color,
+          keyframes: preset.keyframes
+            ? { ...c.keyframes, ...preset.keyframes }
+            : c.keyframes,
+          effects: preset.effects ? [...(c.effects ?? []), ...preset.effects] : c.effects,
+          model3d: preset.model3d ? { ...(c.model3d ?? defaultModel3DConfig()), ...preset.model3d } : c.model3d,
+        };
+      }),
+    })),
+
+  rippleDeleteRange: (rawStart, rawEnd) =>
+    set((s) => {
+      const startSec = Math.max(0, Math.min(rawStart, rawEnd));
+      const endSec = Math.max(startSec, Math.max(rawStart, rawEnd));
+      const cutDur = endSec - startSec;
+      if (cutDur < 0.03) return s;
+
+      const nextClips: TimelineClip[] = [];
+      for (const c of s.clips) {
+        const cStart = c.startSec;
+        const cEnd = c.startSec + c.durationSec;
+        if (cEnd <= startSec) {
+          nextClips.push(c);
+        } else if (cStart >= endSec) {
+          nextClips.push({ ...c, startSec: Math.max(0, cStart - cutDur) });
+        } else if (cStart >= startSec && cEnd <= endSec) {
+          // Completely inside cut range -> drop
+        } else if (cStart < startSec && cEnd > endSec) {
+          // Straddles cut range -> split into left + shifted right
+          const leftDur = startSec - cStart;
+          const rightDur = cEnd - endSec;
+          const rightSourceAdvance = (endSec - cStart) * Math.max(0.05, c.speed || 1);
+          if (leftDur >= 0.04) {
+            nextClips.push({ ...c, durationSec: leftDur });
+          }
+          if (rightDur >= 0.04) {
+            nextClips.push({
+              ...c,
+              id: uid('clip'),
+              startSec: startSec,
+              durationSec: rightDur,
+              sourceInSec: c.sourceInSec + rightSourceAdvance,
+            });
+          }
+        } else if (cStart < startSec && cEnd > startSec) {
+          // Overlaps left boundary
+          const leftDur = startSec - cStart;
+          if (leftDur >= 0.04) {
+            nextClips.push({ ...c, durationSec: leftDur });
+          }
+        } else {
+          // Overlaps right boundary
+          const trimLeft = endSec - cStart;
+          const remDur = cEnd - endSec;
+          if (remDur >= 0.04) {
+            nextClips.push({
+              ...c,
+              startSec: startSec,
+              durationSec: remDur,
+              sourceInSec: c.sourceInSec + trimLeft * Math.max(0.05, c.speed || 1),
+            });
+          }
+        }
+      }
+
+      // Shift captions & prune words inside deleted span
+      const nextCaptions: CaptionCue[] = [];
+      for (const cue of s.captions) {
+        if (cue.endSec <= startSec) {
+          nextCaptions.push(cue);
+        } else if (cue.startSec >= endSec) {
+          nextCaptions.push({
+            ...cue,
+            startSec: Math.max(0, cue.startSec - cutDur),
+            endSec: Math.max(0, cue.endSec - cutDur),
+            words: cue.words?.map((w) => ({
+              ...w,
+              startSec: Math.max(0, w.startSec - cutDur),
+              endSec: Math.max(0, w.endSec - cutDur),
+            })),
+          });
+        } else {
+          const keptWords = (cue.words ?? [])
+            .filter((w) => w.endSec <= startSec + 0.02 || w.startSec >= endSec - 0.02)
+            .map((w) =>
+              w.startSec >= endSec - 0.02
+                ? {
+                    ...w,
+                    startSec: Math.max(0, w.startSec - cutDur),
+                    endSec: Math.max(0, w.endSec - cutDur),
+                  }
+                : w
+            );
+          if (keptWords.length > 0) {
+            nextCaptions.push({
+              ...cue,
+              startSec: keptWords[0].startSec,
+              endSec: keptWords[keptWords.length - 1].endSec,
+              text: keptWords.map((w) => w.word).join(' '),
+              words: keptWords,
+            });
+          }
+        }
+      }
+
+      return {
+        past: [...s.past.slice(-(MAX_HISTORY - 1)), snapshotOf(s)],
+        future: [],
+        revision: s.revision + 1,
+        clips: s.magneticEnabled ? applyMagneticV1(nextClips) : nextClips,
+        captions: nextCaptions,
+        currentTimeSec: Math.min(s.currentTimeSec, startSec),
+      };
+    }),
+
+  groupSelectedIntoCompound: () => {
+    const s = get();
+    const ids = new Set(
+      s.selectedClipIds.length > 0
+        ? s.selectedClipIds
+        : s.selectedClipId
+          ? [s.selectedClipId]
+          : []
+    );
+    const selected = s.clips.filter((c) => ids.has(c.id));
+    if (selected.length < 2) {
+      s.showToast('Select 2 or more clips to create a Compound Clip');
+      return;
+    }
+    const minStart = Math.min(...selected.map((c) => c.startSec));
+    const maxEnd = Math.max(...selected.map((c) => c.startSec + c.durationSec));
+    const primaryTrack = selected.find((c) => c.trackId === 'v1')?.trackId ?? selected[0].trackId;
+    const nestedClips = selected.map((c) => ({
+      ...c,
+      startSec: Math.max(0, c.startSec - minStart),
+    }));
+    const usedTrackIds = new Set(selected.map((c) => c.trackId));
+    const nestedTracks = s.tracks.filter((t) => usedTrackIds.has(t.id));
+
+    const compound: TimelineClip = {
+      id: uid('compound'),
+      trackId: primaryTrack,
+      mediaId: null,
+      kind: 'compound',
+      name: `Compound (${selected.length} clips)`,
+      startSec: minStart,
+      durationSec: Math.max(0.1, maxEnd - minStart),
+      sourceInSec: 0,
+      sourceDurationSec: Math.max(0.1, maxEnd - minStart),
+      speed: 1,
+      volume: 1,
+      muted: false,
+      fadeInSec: 0,
+      fadeOutSec: 0,
+      linkedToClipId: null,
+      transform: defaultTransform(),
+      color: defaultColorGrade(),
+      keyframes: {},
+      transitionIn: null,
+      transitionOut: null,
+      text: null,
+      compoundClips: nestedClips,
+      compoundTracks: nestedTracks,
+    };
+
+    const nextClips = [...s.clips.filter((c) => !ids.has(c.id)), compound];
+    set({
+      past: [...s.past.slice(-(MAX_HISTORY - 1)), snapshotOf(s)],
+      future: [],
+      revision: s.revision + 1,
+      clips: nextClips,
+      selectedClipId: compound.id,
+      selectedClipIds: [compound.id],
+    });
+    s.showToast(`Created ${compound.name}`);
+  },
+
+  unpackCompoundClip: (clipId) => {
+    const s = get();
+    const target = s.clips.find((c) => c.id === clipId && c.kind === 'compound');
+    if (!target || !target.compoundClips?.length) return;
+    const restored = target.compoundClips.map((nc) => ({
+      ...nc,
+      id: uid('clip'),
+      startSec: Math.max(0, target.startSec + nc.startSec),
+    }));
+    const nextClips = [...s.clips.filter((c) => c.id !== clipId), ...restored];
+    set({
+      past: [...s.past.slice(-(MAX_HISTORY - 1)), snapshotOf(s)],
+      future: [],
+      revision: s.revision + 1,
+      clips: nextClips,
+      selectedClipId: restored[0]?.id ?? null,
+      selectedClipIds: restored.map((c) => c.id),
+    });
+    s.showToast(`Unpacked ${restored.length} clips`);
+  },
+
+  applyLiveTimelinePatch: (patch) =>
+    set((s) => ({
+      past: [...s.past.slice(-(MAX_HISTORY - 1)), snapshotOf(s)],
+      future: [],
+      revision: s.revision + 1,
+      tracks: patch.tracks ?? s.tracks,
+      clips: patch.clips ?? s.clips,
+      captions: patch.captions ?? s.captions,
+      markers: patch.markers ?? s.markers,
+      projectWidth: patch.width ?? s.projectWidth,
+      projectHeight: patch.height ?? s.projectHeight,
+      projectFps: patch.fps ?? s.projectFps,
+      toastMessage: patch.label ? `Live Sync: ${patch.label}` : 'Live Sync applied',
+    })),
+
+  setCurveEditorOpen: (open, prop) =>
+    set((s) => ({
+      curveEditorOpen: open,
+      curveEditorProp: prop ?? s.curveEditorProp,
+    })),
+
+  setMaskEditActive: (active) => set({ maskEditActive: active }),
 
   setTrackPickerActive: (active) => set({ trackPickerActive: active }),
   setTrackInitBox: (box) => set({ trackInitBox: box }),

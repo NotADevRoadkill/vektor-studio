@@ -20,11 +20,24 @@ pub struct CacheManager {
 }
 
 impl CacheManager {
+    pub fn default_root() -> PathBuf {
+        #[cfg(windows)]
+        if let Ok(local) = std::env::var("LOCALAPPDATA") {
+            return PathBuf::from(local)
+                .join("com.vektor.studio")
+                .join("cache")
+                .join("vektor_cache");
+        }
+        std::env::temp_dir().join("vektor_cache")
+    }
+
     pub fn new(root: PathBuf, max_mb: u64) -> VektorResult<Self> {
         fs::create_dir_all(root.join("proxies"))?;
         fs::create_dir_all(root.join("peaks"))?;
         fs::create_dir_all(root.join("sprites"))?;
         fs::create_dir_all(root.join("graphics"))?;
+        fs::create_dir_all(root.join("mattes"))?;
+        fs::create_dir_all(root.join("render3d"))?;
         Ok(Self {
             root,
             max_bytes: max_mb * 1024 * 1024,
@@ -48,7 +61,7 @@ impl CacheManager {
     }
 
     pub fn resolve_subdir_file(&self, subdir: &str, filename: &str) -> Option<PathBuf> {
-        if !matches!(subdir, "proxies" | "peaks" | "sprites" | "graphics") {
+        if !matches!(subdir, "proxies" | "peaks" | "sprites" | "graphics" | "mattes") {
             return None;
         }
         // Prevent path traversal

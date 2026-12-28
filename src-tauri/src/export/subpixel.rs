@@ -69,6 +69,14 @@ pub fn clip_needs_subpixel_prepass(clip: &ExportClip, info: &MediaInfo) -> bool 
     if clip.chroma_key.enabled
         || has_keyframe_motion(&clip.keyframes.rotation)
         || clip.transform.rotation.abs() > 0.05
+        || clip.transform.z.abs() > 1e-4
+        || clip.transform.rot_x.abs() > 1e-4
+        || clip.transform.rot_y.abs() > 1e-4
+        || clip.transform.motion_blur.abs() > 1e-4
+        || clip.keyframes.has_3d_animation()
+        || clip.speed_ramp.len() >= 2
+        || clip.audio_reactive.iter().any(|a| a.enabled)
+        || clip.subject_matte_path.is_some()
         || (!clip.mask.shape.is_empty() && clip.mask.shape != "none")
         || clip.transform.shake.abs() >= 0.005
     {
@@ -77,14 +85,84 @@ pub fn clip_needs_subpixel_prepass(clip: &ExportClip, info: &MediaInfo) -> bool 
     true
 }
 
-fn apply_easing(p: f64, easing: &str) -> f64 {
+pub fn eval_cubic_bezier_f64(x: f64, x1: f64, y1: f64, x2: f64, y2: f64) -> f64 {
+    let tc = x.clamp(0.0, 1.0);
+    if tc <= 0.0 {
+        return 0.0;
+    }
+    if tc >= 1.0 {
+        return 1.0;
+    }
+    let cx1 = x1.clamp(0.0, 1.0);
+    let cx2 = x2.clamp(0.0, 1.0);
+    let sample_x = |u: f64| {
+        3.0 * (1.0 - u).powi(2) * u * cx1 + 3.0 * (1.0 - u) * u * u * cx2 + u.powi(3)
+    };
+    let sample_dx = |u: f64| {
+        3.0 * (1.0 - u).powi(2) * cx1
+            + 6.0 * (1.0 - u) * u * (cx2 - cx1)
+            + 3.0 * u * u * (1.0 - cx2)
+    };
+    let sample_y = |u: f64| {
+        3.0 * (1.0 - u).powi(2) * u * y1 + 3.0 * (1.0 - u) * u * u * y2 + u.powi(3)
+    };
+
+    let mut u = tc;
+    for _ in 0..6 {
+        let err = sample_x(u) - tc;
+        if err.abs() < 1e-6 {
+            return sample_y(u);
+        }
+        let d = sample_dx(u);
+        if d.abs() < 1e-6 {
+            break;
+        }
+        u -= err / d;
+        if !(0.0..=1.0).contains(&u) {
+            break;
+        }
+    }
+    let mut lo = 0.0;
+    let mut hi = 1.0;
+    u = tc;
+    for _ in 0..16 {
+        let xm = sample_x(u);
+        if (xm - tc).abs() < 1e-6 {
+            break;
+        }
+        if xm < tc {
+            lo = u;
+        } else {
+            hi = u;
+        }
+        u = 0.5 * (lo + hi);
+    }
+    sample_y(u)
+}
+
+pub fn apply_easing_with_bezier(p: f64, easing: &str, bezier: Option<[f64; 4]>) -> f64 {
     let t = p.clamp(0.0, 1.0);
+    if easing == "bezier" {
+        if let Some([x1, y1, x2, y2]) = bezier {
+            return eval_cubic_bezier_f64(t, x1, y1, x2, y2);
+        }
+    }
     match easing {
         "easeOut" => 1.0 - (1.0 - t).powi(3),
-        "easeInOut" => 3.0 * t * t - 2.0 * t * t * t,
+        "easeInOut" => {
+            if t < 0.5 {
+                2.0 * t * t
+            } else {
+                1.0 - (-2.0 * t + 2.0).powi(2) / 2.0
+            }
+        }
         "easeOutBack" => 1.0 + 2.70158 * (t - 1.0).powi(3) + 1.70158 * (t - 1.0).powi(2),
         _ => t,
     }
+}
+
+fn apply_easing(p: f64, easing: &str) -> f64 {
+    apply_easing_with_bezier(p, easing, None)
 }
 
 pub fn eval_keyframes_f64(kfs: &[ExportKeyframe], base_val: f64, local_t: f64) -> f64 {
@@ -107,7 +185,7 @@ pub fn eval_keyframes_f64(kfs: &[ExportKeyframe], base_val: f64, local_t: f64) -
         let b = &win[1];
         if local_t >= a.time_offset_sec && local_t <= b.time_offset_sec {
             let span = (b.time_offset_sec - a.time_offset_sec).max(1e-6);
-            let p = apply_easing((local_t - a.time_offset_sec) / span, &b.easing);
+            let p = apply_easing_with_bezier((local_t - a.time_offset_sec) / span, &b.easing, b.bezier);
             return a.value + (b.value - a.value) * p;
         }
     }
@@ -1098,6 +1176,12 @@ mod tests {
             graphic: None,
             effect: None,
             effects: vec![],
+            model3d: None,
+            speed_ramp: vec![],
+            audio_reactive: vec![],
+            subject_matte_path: None,
+            compound_clips: vec![],
+            compound_tracks: vec![],
         };
 
         // Measure consecutive frame-to-frame luma MAD across 30 frames of a 4s 60fps 1.00->1.04 zoom (~0.16 px/frame!)

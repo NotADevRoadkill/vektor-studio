@@ -9,6 +9,7 @@ import type {
   ExportProgressEvent,
   LosslessEligibility,
   MediaAsset,
+  MotionPreset,
   SfxAsset,
   SpriteMeta,
   SystemFontInfo,
@@ -99,14 +100,15 @@ export async function pickMediaFiles(): Promise<string[]> {
   if (!isTauriRuntime()) return [];
   const selected = await open({
     multiple: true,
-    title: 'Import Video, Audio, or Images',
+    title: 'Import Video, Audio, Images, or 3D Models (.glb)',
     filters: [
       {
-        name: 'Media Files',
+        name: 'Media & 3D Files',
         extensions: [
           'mp4', 'mov', 'mkv', 'webm', 'avi', 'm4v', 'ts', 'mts',
           'mp3', 'wav', 'flac', 'aac', 'm4a', 'ogg',
           'png', 'jpg', 'jpeg', 'webp',
+          'glb', 'gltf',
         ],
       },
     ],
@@ -302,12 +304,107 @@ export async function subscribeTrackingProgress(
   return listen<TrackingProgressEvent>('tracking:progress', (ev) => onProgress(ev.payload));
 }
 
+export async function pickSaveStillPath(defaultName: string): Promise<string | null> {
+  if (!isTauriRuntime()) return null;
+  return save({
+    title: 'Export Graded Still / Thumbnail',
+    defaultPath: `${defaultName}_frame.png`,
+    filters: [
+      { name: 'PNG Image', extensions: ['png'] },
+      { name: 'WebP Image', extensions: ['webp'] },
+    ],
+  });
+}
+
+export async function saveStillImage(path: string, dataUrl: string): Promise<void> {
+  return invoke<void>('save_still_image', { path, dataUrl });
+}
+
+export interface AudioSyncResult {
+  offsetSec: number;
+  confidence: number;
+}
+
+export async function syncClipsByAudio(
+  referenceMediaId: string,
+  targetMediaId: string
+): Promise<AudioSyncResult> {
+  return invoke<AudioSyncResult>('sync_clips_by_audio', {
+    referenceMediaId,
+    targetMediaId,
+  });
+}
+
+export interface SilenceSpan {
+  startSec: number;
+  endSec: number;
+  durationSec: number;
+}
+
+export async function detectAudioSilences(
+  mediaPath: string,
+  noiseDb = -32,
+  minDurationSec = 0.45
+): Promise<SilenceSpan[]> {
+  return invoke<SilenceSpan[]>('detect_audio_silences', {
+    mediaPath,
+    noiseDb,
+    minDurationSec,
+  });
+}
+
+export async function listMotionPresets(): Promise<MotionPreset[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke<MotionPreset[]>('list_motion_presets');
+}
+
+export async function saveMotionPreset(preset: MotionPreset): Promise<void> {
+  return invoke<void>('save_motion_preset', { preset });
+}
+
+export async function deleteMotionPreset(id: string): Promise<void> {
+  return invoke<void>('delete_motion_preset', { id });
+}
+
+export interface SegmentSubjectResult {
+  ok: boolean;
+  mattePath: string;
+  cacheFilename: string;
+  mode: string;
+}
+
+export async function segmentClipSubject(
+  mediaPath: string,
+  startSec: number,
+  durationSec: number,
+  threshold = 0.45
+): Promise<SegmentSubjectResult> {
+  return invoke<SegmentSubjectResult>('segment_clip_subject', {
+    mediaPath,
+    startSec,
+    durationSec,
+    threshold,
+  });
+}
+
+export interface SeparateStemsResult {
+  ok: boolean;
+  mode: string;
+  vocalsPath: string;
+  otherPath: string;
+}
+
+export async function separateAudioStems(mediaPath: string): Promise<SeparateStemsResult> {
+  return invoke<SeparateStemsResult>('separate_audio_stems', { mediaPath });
+}
+
 export async function subscribeBackendEvents(handlers: {
   onProxyStatus: (e: ProxyStatusEvent) => void;
   onMediaAssetsReady: (e: MediaAssetsReadyEvent) => void;
   onTelemetry: (e: SystemTelemetry) => void;
   onExportProgress: (e: ExportProgressEvent) => void;
   onOpenProject?: (path: string) => void;
+  onPatchTimeline?: (patch: Record<string, unknown>) => void;
 }): Promise<UnlistenFn[]> {
   if (!isTauriRuntime()) return [];
   const listeners = [
@@ -321,6 +418,12 @@ export async function subscribeBackendEvents(handlers: {
   if (handlers.onOpenProject) {
     const cb = handlers.onOpenProject;
     listeners.push(listen<string>('app:open_project', (ev) => cb(ev.payload)));
+  }
+  if (handlers.onPatchTimeline) {
+    const cb = handlers.onPatchTimeline;
+    listeners.push(
+      listen<Record<string, unknown>>('app:patch_timeline', (ev) => cb(ev.payload))
+    );
   }
   return Promise.all(listeners);
 }
@@ -337,7 +440,7 @@ export function buildMediaUrl(
 export function buildCacheUrl(
   port: number,
   token: string,
-  subdir: 'peaks' | 'sprites',
+  subdir: 'peaks' | 'sprites' | 'mattes',
   filename: string
 ): string {
   return `http://127.0.0.1:${port}/cache/${subdir}/${encodeURIComponent(filename)}?token=${encodeURIComponent(token)}`;

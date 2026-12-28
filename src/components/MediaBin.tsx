@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
+  Box,
   Film,
   FileText,
   FolderOpen,
@@ -28,13 +29,15 @@ import {
   pickSrtFile,
   requestProxy,
   revealInExplorer,
+  separateAudioStems,
 } from '../lib/tauriBridge';
 import { lintCaptionsAndGraphics } from '../lib/captionLinter';
 import { CAPTION_PRESETS, formatShortTime } from '../lib/formatters';
 import type { BgmAsset, SfxAsset } from '../types/project';
 import { ContextMenu, type ContextMenuState } from './ContextMenu';
+import { TranscriptPanel } from './TranscriptPanel';
 
-type BinTab = 'media' | 'titles' | 'sfx' | 'captions';
+type BinTab = 'media' | 'titles' | 'sfx' | 'captions' | 'transcript';
 
 export const MediaBin: React.FC = () => {
   const [tab, setTab] = useState<BinTab>('media');
@@ -194,6 +197,12 @@ export const MediaBin: React.FC = () => {
           >
             Caps ({captions.length})
           </button>
+          <button
+            className={`tab-btn ${tab === 'transcript' ? 'active' : ''}`}
+            onClick={() => setTab('transcript')}
+          >
+            Text
+          </button>
         </div>
       </div>
 
@@ -213,9 +222,9 @@ export const MediaBin: React.FC = () => {
             <div className="drop-empty" onClick={handleImport}>
               <Film size={24} strokeWidth={1.5} />
               <span style={{ fontWeight: 500, color: 'var(--text-secondary)' }}>
-                Drop 4K clips or click to import
+                Drop 4K clips or .GLB 3D models
               </span>
-              <span style={{ fontSize: 10.5 }}>MP4 · MOV · MKV · WAV · PNG</span>
+              <span style={{ fontSize: 10.5 }}>MP4 · MOV · MKV · WAV · PNG · GLB</span>
             </div>
           ) : (
             media.map((asset) => (
@@ -252,6 +261,24 @@ export const MediaBin: React.FC = () => {
                         onSelect: () => void requestProxy(asset.id),
                       },
                       {
+                        id: 'stems',
+                        label: 'Separate Audio Stems (Vocals / Music)',
+                        disabled: !asset.hasAudio,
+                        onSelect: async () => {
+                          showToast(`Separating stems for ${asset.name}...`);
+                          try {
+                            const res = await separateAudioStems(asset.path);
+                            if (res.ok) {
+                              const imp = await importMediaFiles([res.vocalsPath, res.otherPath], false);
+                              if (imp.length > 0) addMediaAssets(imp);
+                              showToast(`Stems ready (${res.mode})`);
+                            }
+                          } catch (err) {
+                            showToast(`Stem split failed: ${String(err)}`);
+                          }
+                        },
+                      },
+                      {
                         id: 'reveal',
                         label: 'Reveal File in Explorer',
                         onSelect: () => void revealInExplorer(asset.path),
@@ -273,6 +300,8 @@ export const MediaBin: React.FC = () => {
                       <Film size={13} color="#60A5FA" />
                     ) : asset.mediaType === 'audio' ? (
                       <Music size={13} color="#34D399" />
+                    ) : asset.mediaType === 'model3d' ? (
+                      <Box size={13} color="#22D3EE" />
                     ) : (
                       <ImageIcon size={13} color="#A78BFA" />
                     )}
@@ -660,6 +689,11 @@ export const MediaBin: React.FC = () => {
               />
             </div>
           ))}
+        </div>
+      )}
+      {tab === 'transcript' && (
+        <div className="bin-body" style={{ overflow: 'hidden', display: 'flex', flexDirection: 'column' }}>
+          <TranscriptPanel />
         </div>
       )}
       <ContextMenu menu={ctxMenu} onClose={() => setCtxMenu(null)} />
