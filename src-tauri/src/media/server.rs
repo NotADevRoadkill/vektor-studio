@@ -17,7 +17,7 @@ use tokio::fs::File;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio::net::TcpListener;
 use tokio_util::io::ReaderStream;
-use tower_http::cors::{Any, CorsLayer};
+use tower_http::cors::{AllowOrigin, Any, CorsLayer};
 
 const STREAM_CHUNK_BYTES: usize = 256 * 1024; // 256 KB chunks keep RAM flat on 4K streams
 
@@ -66,8 +66,19 @@ pub async fn start_media_server(
         app_handle,
     };
 
+    let allowed_origins: Vec<HeaderValue> = [
+        "http://tauri.localhost",
+        "https://tauri.localhost",
+        "tauri://localhost",
+        "http://localhost:1420",
+        "http://127.0.0.1:1420",
+    ]
+    .iter()
+    .filter_map(|o| HeaderValue::from_str(o).ok())
+    .collect();
+
     let cors = CorsLayer::new()
-        .allow_origin(Any)
+        .allow_origin(AllowOrigin::list(allowed_origins))
         .allow_methods(Any)
         .allow_headers(Any)
         .expose_headers([
@@ -119,12 +130,17 @@ async fn api_open_project(
     if query.token.as_deref() != Some(state.token.as_str()) {
         return (StatusCode::UNAUTHORIZED, "Invalid session token").into_response();
     }
-    let path = PathBuf::from(&payload.path);
-    if !path.is_file() {
-        return (StatusCode::NOT_FOUND, "Project file not found").into_response();
-    }
+    let validated = match crate::security::validate_ipc_path(
+        &payload.path,
+        true,
+        crate::security::PROJECT_READ_EXTENSIONS,
+        "open-project",
+    ) {
+        Ok(p) => p,
+        Err(_) => return (StatusCode::BAD_REQUEST, "Invalid project file path").into_response(),
+    };
     if let Some(ref handle) = state.app_handle {
-        let _ = handle.emit("app:open_project", payload.path.clone());
+        let _ = handle.emit("app:open_project", validated.to_string_lossy().to_string());
         if let Some(win) = handle.get_webview_window("main") {
             let _ = win.unminimize();
             let _ = win.set_focus();

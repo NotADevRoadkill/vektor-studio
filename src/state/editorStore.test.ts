@@ -323,4 +323,36 @@ describe('editorStore timeline & magnetic engine', () => {
     useEditorStore.getState().undo();
     expect(useEditorStore.getState().clips[0].keyframes.x?.length).toBe(41);
   });
+
+  it('tracks manual vs autosave revisions without losing edits made during async saves', () => {
+    const st = useEditorStore.getState();
+    expect(st.revision).toBe(0);
+    expect(st.lastSavedRevision).toBe(0);
+
+    // Edit 1: rename project -> marks dirty
+    st.setProjectName('Director Cut');
+    const rev1 = useEditorStore.getState().revision;
+    expect(rev1).toBeGreaterThan(0);
+    expect(useEditorStore.getState().lastSavedRevision).toBe(0);
+
+    // Background autosave of rev1 must NOT clear manual unsaved state!
+    useEditorStore.getState().markAutosaved(rev1);
+    expect(useEditorStore.getState().lastAutosavedRevision).toBe(rev1);
+    expect(useEditorStore.getState().lastSavedRevision).toBe(0);
+
+    // Simulate concurrent edit (rev2) happening while manual save of rev1 is in flight
+    useEditorStore.getState().appendMediaToTimeline('m1');
+    const rev2 = useEditorStore.getState().revision;
+    expect(rev2).toBeGreaterThan(rev1);
+
+    // Manual save finishes for rev1 -> project must REMAIN dirty because rev2 > rev1!
+    useEditorStore.getState().markSaved(rev1);
+    expect(useEditorStore.getState().lastSavedRevision).toBe(rev1);
+    expect(useEditorStore.getState().revision).toBe(rev2);
+    expect(useEditorStore.getState().revision !== useEditorStore.getState().lastSavedRevision).toBe(true);
+
+    // Manual save finishes for rev2 -> now clean
+    useEditorStore.getState().markSaved(rev2);
+    expect(useEditorStore.getState().revision === useEditorStore.getState().lastSavedRevision).toBe(true);
+  });
 });

@@ -11,14 +11,25 @@ pub struct SrtCue {
     pub text: String,
 }
 
-/// Atomically saves a `.vektor` project JSON file via write-then-rename.
+/// Atomically saves a `.vektor` project JSON file via write-then-direct-rename.
+/// Uses a unique temp filename per save so concurrent saves/autosaves never collide,
+/// and never deletes the existing destination before rename succeeds.
 pub async fn save_project_atomic(path: &Path, json_content: &str) -> VektorResult<()> {
     if let Some(parent) = path.parent() {
-        tokio::fs::create_dir_all(parent).await?;
+        if !parent.as_os_str().is_empty() {
+            tokio::fs::create_dir_all(parent).await?;
+        }
     }
-    let tmp = path.with_extension("vektor.tmp");
-    tokio::fs::write(&tmp, json_content.as_bytes()).await?;
-    tokio::fs::rename(&tmp, path).await?;
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("project");
+    let tmp = path.with_file_name(format!("{stem}.vektor.tmp_{}", uuid::Uuid::new_v4()));
+    if let Err(e) = tokio::fs::write(&tmp, json_content.as_bytes()).await {
+        let _ = tokio::fs::remove_file(&tmp).await;
+        return Err(e.into());
+    }
+    crate::security::replace_file_safely(&tmp, path).await?;
     Ok(())
 }
 

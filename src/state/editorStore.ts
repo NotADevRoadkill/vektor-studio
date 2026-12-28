@@ -92,7 +92,12 @@ export interface EditorState {
   showScopes: boolean;
   autosaveRecoveryJson: string | null;
   lastSavedRevision: number;
+  lastAutosavedRevision: number;
   revision: number;
+  unsavedPrompt: {
+    actionLabel: string;
+    resolve: (choice: 'save' | 'discard' | 'cancel') => void;
+  } | null;
 
   // Timeline Viewport
   pixelsPerSecond: number;
@@ -152,7 +157,11 @@ export interface EditorState {
   toggleSafeZones: () => void;
   toggleScopes: () => void;
   setAutosaveRecovery: (json: string | null) => void;
-  markSaved: () => void;
+  setProjectName: (name: string) => void;
+  markSaved: (savedRevision?: number) => void;
+  markAutosaved: (savedRevision: number) => void;
+  requestUnsavedConfirm: (actionLabel: string) => Promise<'save' | 'discard' | 'cancel'>;
+  resolveUnsavedPrompt: (choice: 'save' | 'discard' | 'cancel') => void;
   setZoom: (pps: number, scrollLeftPx?: number) => void;
   setScrollLeft: (px: number) => void;
   setInspectorTab: (tab: InspectorTab) => void;
@@ -403,7 +412,9 @@ export const useEditorStore = create<EditorState>((set, get) => ({
   showScopes: false,
   autosaveRecoveryJson: null,
   lastSavedRevision: 0,
+  lastAutosavedRevision: 0,
   revision: 0,
+  unsavedPrompt: null,
 
   pixelsPerSecond: 64,
   scrollLeftPx: 0,
@@ -443,7 +454,8 @@ export const useEditorStore = create<EditorState>((set, get) => ({
     set((s) => {
       const existingPaths = new Set(s.media.map((m) => m.path));
       const fresh = assets.filter((a) => !existingPaths.has(a.path));
-      return { media: [...s.media, ...fresh] };
+      if (fresh.length === 0) return s;
+      return { media: [...s.media, ...fresh], revision: s.revision + 1 };
     }),
 
   removeMediaAsset: (mediaId) =>
@@ -522,7 +534,36 @@ export const useEditorStore = create<EditorState>((set, get) => ({
   toggleSafeZones: () => set((s) => ({ showSafeZones: !s.showSafeZones })),
   toggleScopes: () => set((s) => ({ showScopes: !s.showScopes })),
   setAutosaveRecovery: (json) => set({ autosaveRecoveryJson: json }),
-  markSaved: () => set((s) => ({ lastSavedRevision: s.revision })),
+  setProjectName: (name) =>
+    set((s) => ({
+      projectName: name,
+      revision: name === s.projectName ? s.revision : s.revision + 1,
+    })),
+  markSaved: (savedRevision) =>
+    set((s) => {
+      const rev = savedRevision !== undefined ? savedRevision : s.revision;
+      return {
+        lastSavedRevision: Math.max(s.lastSavedRevision, rev),
+        lastAutosavedRevision: Math.max(s.lastAutosavedRevision, rev),
+      };
+    }),
+  markAutosaved: (savedRevision) =>
+    set((s) => ({
+      lastAutosavedRevision: Math.max(s.lastAutosavedRevision, savedRevision),
+    })),
+  requestUnsavedConfirm: (actionLabel) =>
+    new Promise<'save' | 'discard' | 'cancel'>((resolve) => {
+      const existing = get().unsavedPrompt;
+      if (existing) {
+        existing.resolve('cancel');
+      }
+      set({ unsavedPrompt: { actionLabel, resolve } });
+    }),
+  resolveUnsavedPrompt: (choice) => {
+    const prompt = get().unsavedPrompt;
+    set({ unsavedPrompt: null });
+    prompt?.resolve(choice);
+  },
   setZoom: (pps, scrollLeftPx) =>
     set((s) => ({
       pixelsPerSecond: Math.max(8, Math.min(480, pps)),
@@ -1685,6 +1726,7 @@ export const useEditorStore = create<EditorState>((set, get) => ({
       pendingSnapshot: null,
       revision: 0,
       lastSavedRevision: 0,
+      lastAutosavedRevision: 0,
     });
   },
 
@@ -1711,5 +1753,6 @@ export const useEditorStore = create<EditorState>((set, get) => ({
       future: [],
       revision: 0,
       lastSavedRevision: 0,
+      lastAutosavedRevision: 0,
     }),
 }));

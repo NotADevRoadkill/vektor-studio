@@ -8,7 +8,7 @@ Use this template to run an unbiased, consistent QC gate until the rendered Shor
 Transcode the rendered `1080×1920 @ 60fps` MP4 to a neutral-named `720×1280 @ 30fps` copy (`< 15 MB`) inside `<Artifact Directory Path>\scratch\` with **bit-exact original audio (`-c:a copy`)** so `read_file` ingests BOTH video and audio cleanly without spoiling streamer names or editing context:
 
 ```powershell
-& "C:\Users\alber\Desktop\Prototype Projects\VideoEditor\tools\ffmpeg\ffmpeg.exe" `
+& "<VEKTOR_WORKSPACE>\tools\ffmpeg\ffmpeg.exe" `
   -y -hide_banner -loglevel error -hwaccel d3d11va `
   -i "<rendered_mp4>" `
   -vf "scale=720:1280:flags=lanczos,format=nv12" -r 30 `

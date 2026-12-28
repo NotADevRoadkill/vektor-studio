@@ -3,6 +3,7 @@ name = "vektor"
 version = "0.1.0"
 description = "Vektor — Hyperoptimized 4K Video Editor for Ryzen 3 5300U + 8 GB RAM"
 authors = ["Vektor Studio"]
+license = "MIT"
 edition = "2021"
 default-run = "vektor"
 

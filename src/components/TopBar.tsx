@@ -17,36 +17,46 @@ import {
   clearCache,
   loadProjectFile,
   pickProjectOpenPath,
-  pickProjectSavePath,
   registerProjectMedia,
-  saveProjectFile,
 } from '../lib/tauriBridge';
+import { guardUnsavedChanges, saveCurrentProject } from '../lib/projectGuard';
 import { ASPECT_PRESETS, formatBytes } from '../lib/formatters';
 import type { ProjectFile, ProxyMode } from '../types/project';
 
 export const TopBar: React.FC = () => {
   const projectName = useEditorStore((s) => s.projectName);
-  const projectPath = useEditorStore((s) => s.projectPath);
+  const revision = useEditorStore((s) => s.revision);
+  const lastSavedRevision = useEditorStore((s) => s.lastSavedRevision);
   const projectWidth = useEditorStore((s) => s.projectWidth);
   const projectHeight = useEditorStore((s) => s.projectHeight);
   const backgroundFill = useEditorStore((s) => s.backgroundFill);
   const proxyMode = useEditorStore((s) => s.proxyMode);
   const telemetry = useEditorStore((s) => s.telemetry);
   const bootstrap = useEditorStore((s) => s.bootstrap);
+  const setProjectName = useEditorStore((s) => s.setProjectName);
   const setProxyMode = useEditorStore((s) => s.setProxyMode);
   const setSequenceFormat = useEditorStore((s) => s.setSequenceFormat);
   const setBackgroundFill = useEditorStore((s) => s.setBackgroundFill);
   const setShowExportModal = useEditorStore((s) => s.setShowExportModal);
   const setShowPublishModal = useEditorStore((s) => s.setShowPublishModal);
   const setShowShortcutsModal = useEditorStore((s) => s.setShowShortcutsModal);
-  const serializeProject = useEditorStore((s) => s.serializeProject);
   const loadProjectData = useEditorStore((s) => s.loadProjectData);
   const newProject = useEditorStore((s) => s.newProject);
   const showToast = useEditorStore((s) => s.showToast);
 
   const [hudOpen, setHudOpen] = useState(false);
+  const isDirty = revision !== lastSavedRevision;
+
+  const handleNew = async () => {
+    const ok = await guardUnsavedChanges('starting a new project');
+    if (!ok) return;
+    newProject();
+    void clearAutosave();
+  };
 
   const handleOpen = async () => {
+    const ok = await guardUnsavedChanges('opening another project');
+    if (!ok) return;
     const path = await pickProjectOpenPath();
     if (!path) return;
     try {
@@ -54,6 +64,7 @@ export const TopBar: React.FC = () => {
       const parsed = JSON.parse(raw) as ProjectFile;
       loadProjectData(parsed, path);
       await registerProjectMedia(useEditorStore.getState().media);
+      void clearAutosave();
       showToast(`Opened ${parsed.name}`);
     } catch (e) {
       showToast(`Open failed: ${String(e)}`);
@@ -61,18 +72,7 @@ export const TopBar: React.FC = () => {
   };
 
   const handleSave = async () => {
-    try {
-      const target = projectPath ?? (await pickProjectSavePath(projectName));
-      if (!target) return;
-      const json = JSON.stringify(serializeProject(), null, 2);
-      await saveProjectFile(target, json);
-      useEditorStore.setState({ projectPath: target });
-      useEditorStore.getState().markSaved();
-      void clearAutosave();
-      showToast('Project saved');
-    } catch (e) {
-      showToast(`Save failed: ${String(e)}`);
-    }
+    await saveCurrentProject();
   };
 
   const handleClearCache = async () => {
@@ -103,21 +103,21 @@ export const TopBar: React.FC = () => {
         <input
           className="project-title-input"
           value={projectName}
-          onChange={(e) => useEditorStore.setState({ projectName: e.target.value })}
+          onChange={(e) => setProjectName(e.target.value)}
           aria-label="Project name"
         />
 
-        <button className="icon-btn" onClick={newProject} title="New Project">
+        <button className="icon-btn" onClick={() => void handleNew()} title="New Project">
           <FilePlus2 size={13} />
           New
         </button>
-        <button className="icon-btn" onClick={handleOpen} title="Open Project">
+        <button className="icon-btn" onClick={() => void handleOpen()} title="Open Project">
           <FolderOpen size={13} />
           Open
         </button>
-        <button className="icon-btn" onClick={handleSave} title="Save Project (Ctrl+S)">
+        <button className="icon-btn" onClick={() => void handleSave()} title="Save Project (Ctrl+S)">
           <Save size={13} />
-          Save
+          Save{isDirty ? ' •' : ''}
         </button>
       </div>
 

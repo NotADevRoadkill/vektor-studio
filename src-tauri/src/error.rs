@@ -13,6 +13,8 @@ pub enum VektorError {
     ExportFailed(String),
     #[error("Export cancelled by user")]
     ExportCancelled,
+    #[error("Invalid input: {0}")]
+    InvalidInput(String),
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
     #[error("JSON error: {0}")]

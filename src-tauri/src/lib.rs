@@ -3,6 +3,7 @@ pub mod export;
 pub mod ffmpeg;
 pub mod media;
 pub mod project;
+pub mod security;
 pub mod system;
 
 use crate::error::{VektorError, VektorResult};
@@ -253,10 +254,15 @@ async fn import_media_files(
     let mut imported = Vec::new();
 
     for raw_path in paths {
-        let path = PathBuf::from(&raw_path);
-        if !path.is_file() {
-            continue;
-        }
+        let path = match security::validate_ipc_path(
+            &raw_path,
+            true,
+            security::MEDIA_EXTENSIONS,
+            "import_media",
+        ) {
+            Ok(p) => p,
+            Err(_) => continue,
+        };
         let mut info = probe_media(&bins.ffprobe, &path).await?;
 
         // Reuse cached proxy if already generated
@@ -396,7 +402,7 @@ async fn analyze_lossless(
 async fn start_export(
     app: AppHandle,
     state: State<'_, AppState>,
-    request: ExportRequest,
+    mut request: ExportRequest,
 ) -> VektorResult<()> {
     let bins = state
         .ffmpeg
@@ -404,7 +410,17 @@ async fn start_export(
         .as_ref()
         .ok_or_else(|| VektorError::FfmpegNotFound("FFmpeg binary missing".into()))?
         .clone();
+    let validated_out = security::validate_ipc_path(
+        &request.output_path,
+        false,
+        security::VIDEO_OUTPUT_EXTENSIONS,
+        "export",
+    )?;
+    request.output_path = validated_out.to_string_lossy().to_string();
+
     let reg_snapshot = state.media_registry.read().clone();
+    security::validate_export_output_not_source(&validated_out, &request, &reg_snapshot)?;
+
     let controller = state.export_controller.clone();
 
     tokio::spawn(async move {
@@ -431,8 +447,26 @@ async fn register_project_media(
 
     {
         let mut reg = state.media_registry.write();
+        let cache_root = state.cache.root.clone();
         for mut info in assets {
-            let ext = PathBuf::from(&info.path)
+            let Ok(validated_media) = security::validate_ipc_path(
+                &info.path,
+                false,
+                security::MEDIA_EXTENSIONS,
+                "register_media",
+            ) else {
+                continue;
+            };
+            info.path = validated_media.to_string_lossy().to_string();
+            // Never trust arbitrary proxy paths from the web layer; only permit paths inside Vektor's cache dir.
+            if let Some(ref pp) = info.proxy_path {
+                if !security::is_path_inside_dir(std::path::Path::new(pp), &cache_root) {
+                    info.proxy_path = None;
+                    info.proxy_status = "none".to_string();
+                    info.proxy_progress = 0.0;
+                }
+            }
+            let ext = validated_media
                 .extension()
                 .and_then(|e| e.to_str())
                 .map(|s| s.to_lowercase())
@@ -526,30 +560,106 @@ async fn clear_autosave(app: AppHandle) -> VektorResult<()> {
 
 #[tauri::command]
 async fn read_text_file(path: String) -> VektorResult<String> {
-    let text = tokio::fs::read_to_string(&path).await?;
+    // Restricted strictly to `.cube` 3D LUT files (<= 16 MB) so the web layer cannot read arbitrary files.
+    let validated = security::validate_ipc_path(&path, true, security::LUT_EXTENSIONS, "read_lut")?;
+    let meta = tokio::fs::metadata(&validated).await?;
+    if meta.len() > 16 * 1024 * 1024 {
+        return Err(VektorError::InvalidInput(
+            "LUT file exceeds 16 MB safety limit".into(),
+        ));
+    }
+    let text = tokio::fs::read_to_string(&validated).await?;
     Ok(text)
 }
 
 #[tauri::command]
-async fn save_project(path: String, json: String) -> VektorResult<()> {
-    save_project_atomic(PathBuf::from(path).as_path(), &json).await
+async fn save_project(
+    state: State<'_, AppState>,
+    path: String,
+    json: String,
+) -> VektorResult<()> {
+    let validated =
+        security::validate_ipc_path(&path, false, security::PROJECT_WRITE_EXTENSIONS, "save_project")?;
+    // Never allow saving a project file on top of any imported media asset
+    let out_key = security::canonical_path_key(&validated);
+    {
+        let reg = state.media_registry.read();
+        for info in reg.values() {
+            if !info.path.is_empty()
+                && security::canonical_path_key(std::path::Path::new(&info.path)) == out_key
+            {
+                return Err(VektorError::InvalidInput(
+                    "Refusing to overwrite imported media with a project file".into(),
+                ));
+            }
+        }
+    }
+    save_project_atomic(validated.as_path(), &json).await
 }
 
 #[tauri::command]
 async fn load_project(path: String) -> VektorResult<String> {
-    load_project_file(PathBuf::from(path).as_path()).await
+    let validated =
+        security::validate_ipc_path(&path, true, security::PROJECT_READ_EXTENSIONS, "load_project")?;
+    let meta = tokio::fs::metadata(&validated).await?;
+    if meta.len() > 64 * 1024 * 1024 {
+        return Err(VektorError::InvalidInput(
+            "Project file exceeds 64 MB safety limit".into(),
+        ));
+    }
+    let text = load_project_file(validated.as_path()).await?;
+    // Ensure .json files are actual Vektor project documents (not arbitrary config/secret JSON files)
+    let is_json = validated
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.eq_ignore_ascii_case("json"))
+        .unwrap_or(false);
+    if is_json {
+        let parsed: serde_json::Value = serde_json::from_str(&text)?;
+        let has_schema = parsed.get("clips").is_some() && parsed.get("tracks").is_some();
+        if !has_schema {
+            return Err(VektorError::InvalidInput(
+                "Selected JSON file is not a valid Vektor project".into(),
+            ));
+        }
+    }
+    Ok(text)
 }
 
 #[tauri::command]
 async fn import_srt_file(path: String) -> VektorResult<Vec<SrtCue>> {
-    let text = tokio::fs::read_to_string(&path).await?;
+    let validated =
+        security::validate_ipc_path(&path, true, security::SRT_EXTENSIONS, "import_srt")?;
+    let meta = tokio::fs::metadata(&validated).await?;
+    if meta.len() > 8 * 1024 * 1024 {
+        return Err(VektorError::InvalidInput(
+            "SRT file exceeds 8 MB safety limit".into(),
+        ));
+    }
+    let text = tokio::fs::read_to_string(&validated).await?;
     Ok(parse_srt(&text))
 }
 
 #[tauri::command]
 async fn export_srt_file(path: String, cues: Vec<SrtCue>) -> VektorResult<()> {
+    let validated =
+        security::validate_ipc_path(&path, false, security::SRT_EXTENSIONS, "export_srt")?;
     let text = format_srt(&cues);
-    tokio::fs::write(&path, text.as_bytes()).await?;
+    if let Some(parent) = validated.parent() {
+        if !parent.as_os_str().is_empty() {
+            tokio::fs::create_dir_all(parent).await?;
+        }
+    }
+    let stem = validated
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("captions");
+    let tmp = validated.with_file_name(format!("{stem}.srt.tmp_{}", uuid::Uuid::new_v4()));
+    if let Err(e) = tokio::fs::write(&tmp, text.as_bytes()).await {
+        let _ = tokio::fs::remove_file(&tmp).await;
+        return Err(e.into());
+    }
+    security::replace_file_safely(&tmp, &validated).await?;
     Ok(())
 }
 
@@ -619,24 +729,17 @@ async fn open_bgm_folder() -> VektorResult<String> {
 
 #[tauri::command]
 async fn open_external_url(url: String) -> VektorResult<()> {
-    if !url.starts_with("https://") {
-        return Err(VektorError::ExportFailed("Only https:// URLs are allowed".into()));
-    }
-    #[cfg(windows)]
-    {
-        let _ = std::process::Command::new("cmd")
-            .args(["/C", "start", "", &url])
-            .spawn();
-    }
-    Ok(())
+    security::open_https_url_safely(&url)
 }
 
 #[tauri::command]
 async fn reveal_in_explorer(path: String) -> VektorResult<()> {
+    let validated =
+        security::validate_ipc_path(&path, true, security::REVEAL_EXTENSIONS, "reveal_in_explorer")?;
     #[cfg(windows)]
     {
         let _ = std::process::Command::new("explorer")
-            .arg(format!("/select,{}", path))
+            .arg(format!("/select,{}", validated.to_string_lossy()))
             .spawn();
     }
     Ok(())
@@ -669,8 +772,22 @@ async fn track_clip_motion(
         .ok_or_else(|| VektorError::FfmpegNotFound("Run scripts/setup-ffmpeg.ps1 first".into()))?
         .clone();
 
-    if !PathBuf::from(&args.media_path).is_file() {
-        return Err(VektorError::MediaNotFound(args.media_path));
+    let validated_media = security::validate_ipc_path(
+        &args.media_path,
+        true,
+        security::MEDIA_EXTENSIONS,
+        "track_motion",
+    )?;
+    let target_key = security::canonical_path_key(&validated_media);
+    let is_registered = {
+        let reg = state.media_registry.read();
+        reg.values()
+            .any(|info| security::canonical_path_key(std::path::Path::new(&info.path)) == target_key)
+    };
+    if !is_registered {
+        return Err(VektorError::MediaNotFound(
+            "Motion tracking requires an imported project media file".into(),
+        ));
     }
 
     let mut cmd = crate::ffmpeg::locator::silent_tokio_command(&PathBuf::from(&python_path), true);
@@ -678,7 +795,7 @@ async fn track_clip_motion(
         .arg("--ffmpeg")
         .arg(&bins.ffmpeg)
         .arg("--media")
-        .arg(&args.media_path)
+        .arg(&validated_media)
         .arg("--start-sec")
         .arg(format!("{:.4}", args.start_sec.max(0.0)))
         .arg("--duration-sec")
@@ -880,7 +997,6 @@ pub fn run() {
 
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
-        .plugin(tauri_plugin_fs::init())
         .setup(move |app| {
             let resource_dir = app.path().resource_dir().ok();
             let ffmpeg = Arc::new(FfmpegBinaries::discover(resource_dir));

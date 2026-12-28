@@ -3791,6 +3791,21 @@ pub async fn run_export_with_handle(
     // Atomic Replacement (Item #4): always render into a sibling temporary file in the destination directory
     // and only replace `req.output_path` on exit code 0 + passing CFR frame-count verification!
     let final_out = PathBuf::from(&req.output_path);
+    // Safety Guard: refuse any export destination that matches an imported source video, audio, image, proxy, or LUT!
+    if let Err(e) = crate::security::validate_export_output_not_source(&final_out, &req, registry) {
+        emit_export(
+            app.as_ref(),
+            "error",
+            0.0,
+            0.0,
+            "0x",
+            None,
+            &req.output_path,
+            &req.mode,
+            Some(e.to_string()),
+        );
+        return Err(e);
+    }
     if let Some(parent) = final_out.parent() {
         if !parent.as_os_str().is_empty() {
             tokio::fs::create_dir_all(parent).await?;
@@ -3882,17 +3897,21 @@ pub async fn run_export_with_handle(
         }
     }
 
-    // Atomic replacement over final output path (remove existing target first on Windows for reliable rename)
-    if final_out.exists() {
-        let _ = tokio::fs::remove_file(&final_out).await;
-    }
-    if let Err(rename_err) = tokio::fs::rename(&temp_out, &final_out).await {
-        // Cross-device fallback
-        tokio::fs::copy(&temp_out, &final_out).await.map_err(|_| {
-            let _ = std::fs::remove_file(&temp_out);
-            rename_err
-        })?;
-        let _ = tokio::fs::remove_file(&temp_out).await;
+    // Safe atomic promotion: rename directly WITHOUT deleting `final_out` first,
+    // and preserve BOTH `final_out` and `temp_out` if finalization fails.
+    if let Err(e) = crate::security::replace_file_safely(&temp_out, &final_out).await {
+        emit_export(
+            app.as_ref(),
+            "error",
+            0.0,
+            0.0,
+            "0x",
+            None,
+            &req.output_path,
+            &req.codec,
+            Some(e.to_string()),
+        );
+        return Err(e);
     }
 
     emit_export(

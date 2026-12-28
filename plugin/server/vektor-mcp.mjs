@@ -18,13 +18,12 @@ import path from 'node:path';
 import os from 'node:os';
 import crypto from 'node:crypto';
 import http from 'node:http';
+import { fileURLToPath } from 'node:url';
 import { execFile, spawn, spawnSync } from 'node:child_process';
 import { promisify } from 'node:util';
 
 const execFileAsync = promisify(execFile);
 
-const WORKSPACE =
-  process.env.VEKTOR_WORKSPACE || 'C:\\Users\\alber\\Desktop\\Prototype Projects\\VideoEditor';
 const LOCAL_APP = process.env.LOCALAPPDATA || os.tmpdir();
 const RUNTIME_JSON = path.join(LOCAL_APP, 'com.vektor.studio', 'runtime.json');
 const SFX_ROOT = path.join(LOCAL_APP, 'com.vektor.studio', 'sfx');
@@ -32,6 +31,144 @@ const BGM_ROOT = path.join(LOCAL_APP, 'com.vektor.studio', 'bgm');
 const RENDER_JOBS_DIR = path.join(LOCAL_APP, 'com.vektor.studio', 'render_jobs');
 const RNNOISE_MODELS_DIR = path.join(LOCAL_APP, 'com.vektor.studio', 'models', 'rnnoise');
 const INFINITE_IMAGE_DURATION_SEC = 86400;
+
+function hasVektorRepoMarkers(dir) {
+  if (!dir) return false;
+  return (
+    fs.existsSync(path.join(dir, 'src-tauri', 'target', 'release', 'bench_project.exe')) ||
+    fs.existsSync(path.join(dir, 'tools', 'ffmpeg', 'ffmpeg.exe')) ||
+    fs.existsSync(path.join(dir, 'src-tauri', 'Cargo.toml'))
+  );
+}
+
+function findRepoRootFromExe(exePath) {
+  if (!exePath) return null;
+  let cur = path.dirname(exePath);
+  for (let i = 0; i < 6; i++) {
+    if (hasVektorRepoMarkers(cur)) return cur;
+    const parent = path.dirname(cur);
+    if (!parent || parent === cur) break;
+    cur = parent;
+  }
+  return null;
+}
+
+function resolveWorkspaceRoot() {
+  if (process.env.VEKTOR_WORKSPACE && fs.existsSync(process.env.VEKTOR_WORKSPACE)) {
+    return path.resolve(process.env.VEKTOR_WORKSPACE);
+  }
+  // 1. Running directly inside a repo checkout (`<repo>/plugin/server/vektor-mcp.mjs`)
+  try {
+    const scriptDir = path.dirname(fileURLToPath(import.meta.url));
+    const repoCandidate = path.resolve(scriptDir, '..', '..');
+    if (hasVektorRepoMarkers(repoCandidate)) return repoCandidate;
+  } catch { /* ignore */ }
+  // 2. Discover from last launched Vektor desktop runtime (`%LOCALAPPDATA%\com.vektor.studio\runtime.json`)
+  try {
+    if (fs.existsSync(RUNTIME_JSON)) {
+      const rt = JSON.parse(fs.readFileSync(RUNTIME_JSON, 'utf8'));
+      const fromExe = findRepoRootFromExe(rt?.exePath);
+      if (fromExe) return fromExe;
+    }
+  } catch { /* ignore */ }
+  // 3. Fallback to current working directory
+  return process.cwd();
+}
+
+const WORKSPACE = resolveWorkspaceRoot();
+
+function canonicalPathKey(filePath) {
+  const abs = path.resolve(filePath);
+  let resolved = abs;
+  try {
+    resolved = fs.realpathSync.native(abs);
+  } catch {
+    // Resolve nearest existing parent directory so symlinks/casing match reliably
+    const tail = [];
+    let cur = abs;
+    while (true) {
+      const parent = path.dirname(cur);
+      if (parent === cur) break;
+      tail.unshift(path.basename(cur));
+      if (fs.existsSync(parent)) {
+        try {
+          resolved = path.join(fs.realpathSync.native(parent), ...tail);
+        } catch {
+          resolved = path.join(parent, ...tail);
+        }
+        break;
+      }
+      cur = parent;
+    }
+  }
+  const clean = resolved.replace(/^\\\\\?\\/, '').replace(/\\/g, '/');
+  return process.platform === 'win32' ? clean.toLowerCase() : clean;
+}
+
+/**
+ * Promotes `tempPath` to `finalPath` directly WITHOUT deleting `finalPath` first.
+ * Preserves BOTH `finalPath` and `tempPath` if finalization fails so no work is ever lost.
+ */
+async function replaceFileSafely(tempPath, finalPath) {
+  try {
+    await fsp.rename(tempPath, finalPath);
+    return;
+  } catch (renameErr) {
+    if (renameErr && renameErr.code === 'EXDEV') {
+      const ext = path.extname(finalPath) || '.tmp';
+      const stem = path.basename(finalPath, ext);
+      const staged = path.join(
+        path.dirname(finalPath),
+        `${stem}.vektor_promote_${crypto.randomBytes(4).toString('hex')}${ext}`
+      );
+      try {
+        await fsp.copyFile(tempPath, staged);
+        await fsp.rename(staged, finalPath);
+        await fsp.rm(tempPath, { force: true }).catch(() => {});
+        return;
+      } catch (copyErr) {
+        await fsp.rm(staged, { force: true }).catch(() => {});
+        throw new Error(
+          `Failed to finalize "${finalPath}" (${copyErr.message}). Existing file was NOT deleted; completed output is preserved at "${tempPath}".`
+        );
+      }
+    }
+    throw new Error(
+      `Failed to replace "${finalPath}" (${renameErr.message}). Existing file was NOT deleted; completed output is preserved at "${tempPath}".`
+    );
+  }
+}
+
+function assertOutputNotOverwritingSources(outPath, proj, projPath, extraPaths = []) {
+  const outKey = canonicalPathKey(outPath);
+  if (projPath && canonicalPathKey(projPath) === outKey) {
+    throw new Error(`Refusing to overwrite project file "${projPath}" with render output.`);
+  }
+  for (const m of proj?.media || []) {
+    if (m?.path && canonicalPathKey(m.path) === outKey) {
+      throw new Error(
+        `Refusing to overwrite imported source media "${m.name || m.path}". Choose a different outputPath.`
+      );
+    }
+    if (m?.proxyPath && canonicalPathKey(m.proxyPath) === outKey) {
+      throw new Error(
+        `Refusing to overwrite proxy file "${m.proxyPath}". Choose a different outputPath.`
+      );
+    }
+  }
+  for (const c of proj?.clips || []) {
+    if (c?.color?.customLutPath && canonicalPathKey(c.color.customLutPath) === outKey) {
+      throw new Error(
+        `Refusing to overwrite imported LUT "${c.color.customLutPath}". Choose a different outputPath.`
+      );
+    }
+  }
+  for (const p of extraPaths) {
+    if (p && canonicalPathKey(p) === outKey) {
+      throw new Error(`Refusing to overwrite protected input/output file "${p}".`);
+    }
+  }
+}
 
 const ACTIVE_CHILDREN = new Set();
 const RENDER_JOBS = new Map();
@@ -236,43 +373,63 @@ function findFirstExisting(candidates) {
 }
 
 function getBinaries() {
+  const roots = [WORKSPACE];
+  try {
+    if (fs.existsSync(RUNTIME_JSON)) {
+      const rt = JSON.parse(fs.readFileSync(RUNTIME_JSON, 'utf8'));
+      const rtRoot = findRepoRootFromExe(rt?.exePath);
+      if (rtRoot && !roots.includes(rtRoot)) roots.push(rtRoot);
+      const exeDir = rt?.exePath ? path.dirname(rt.exePath) : null;
+      if (exeDir && !roots.includes(exeDir)) roots.push(exeDir);
+    }
+  } catch { /* ignore */ }
+  const cwd = process.cwd();
+  if (!roots.includes(cwd)) roots.push(cwd);
+
+  const fromRoots = (...rel) => roots.map((r) => path.join(r, ...rel));
   return {
     vektorExe: findFirstExisting([
-      path.join(WORKSPACE, 'src-tauri', 'target', 'release', 'vektor.exe'),
+      ...fromRoots('src-tauri', 'target', 'release', 'vektor.exe'),
+      ...fromRoots('vektor.exe'),
       path.join(LOCAL_APP, 'Vektor', 'vektor.exe'),
       'C:\\Program Files\\Vektor\\vektor.exe',
     ]),
     renderCli: findFirstExisting([
-      path.join(WORKSPACE, 'src-tauri', 'target', 'release', 'bench_project.exe'),
+      ...fromRoots('src-tauri', 'target', 'release', 'bench_project.exe'),
+      ...fromRoots('bench_project.exe'),
     ]),
     ffmpeg: findFirstExisting([
-      path.join(WORKSPACE, 'tools', 'ffmpeg', 'ffmpeg.exe'),
+      ...fromRoots('tools', 'ffmpeg', 'ffmpeg.exe'),
+      ...fromRoots('ffmpeg', 'ffmpeg.exe'),
       path.join(LOCAL_APP, 'Vektor', 'ffmpeg', 'ffmpeg.exe'),
+      'C:\\Program Files\\Vektor\\ffmpeg\\ffmpeg.exe',
     ]),
     ffprobe: findFirstExisting([
-      path.join(WORKSPACE, 'tools', 'ffmpeg', 'ffprobe.exe'),
+      ...fromRoots('tools', 'ffmpeg', 'ffprobe.exe'),
+      ...fromRoots('ffmpeg', 'ffprobe.exe'),
       path.join(LOCAL_APP, 'Vektor', 'ffmpeg', 'ffprobe.exe'),
+      'C:\\Program Files\\Vektor\\ffmpeg\\ffprobe.exe',
     ]),
     ytDlp: findFirstExisting([
-      path.join(WORKSPACE, 'tools', 'yt-dlp', 'yt-dlp.exe'),
+      ...fromRoots('tools', 'yt-dlp', 'yt-dlp.exe'),
     ]),
     whisperPython: findFirstExisting([
-      path.join(WORKSPACE, 'tools', '.venv-whisper', 'Scripts', 'python.exe'),
+      ...fromRoots('tools', '.venv-whisper', 'Scripts', 'python.exe'),
     ]),
     transcribeScript: findFirstExisting([
-      path.join(WORKSPACE, 'tools', 'transcribe.py'),
+      ...fromRoots('tools', 'transcribe.py'),
     ]),
     trackPython: findFirstExisting([
-      path.join(WORKSPACE, 'tools', '.venv-track', 'Scripts', 'python.exe'),
+      ...fromRoots('tools', '.venv-track', 'Scripts', 'python.exe'),
     ]),
     trackScript: findFirstExisting([
-      path.join(WORKSPACE, 'tools', 'track_motion.py'),
+      ...fromRoots('tools', 'track_motion.py'),
     ]),
     trackHandModel: findFirstExisting([
-      path.join(WORKSPACE, 'tools', 'models', 'hand_landmarker.task'),
+      ...fromRoots('tools', 'models', 'hand_landmarker.task'),
     ]),
     trackFaceModel: findFirstExisting([
-      path.join(WORKSPACE, 'tools', 'models', 'blaze_face_short_range.tflite'),
+      ...fromRoots('tools', 'models', 'blaze_face_short_range.tflite'),
     ]),
   };
 }
@@ -2794,6 +2951,11 @@ async function runCleanDialogue(bins, opts) {
     `${parsedIn.name}_clean${remuxVideo ? parsedIn.ext || '.mp4' : '.wav'}`
   );
   const absOut = opts.outputPath ? resolveProjectPath(opts.outputPath) : defaultOut;
+  if (canonicalPathKey(absOut) === canonicalPathKey(absIn)) {
+    throw new Error(
+      `Refusing to overwrite input dialogue file "${absIn}". Choose a different outputPath.`
+    );
+  }
   await fsp.mkdir(path.dirname(absOut), { recursive: true });
 
   const denoise = opts.denoise !== false;
@@ -2980,12 +3142,8 @@ async function runCleanDialogue(bins, opts) {
       await runFfmpegStep(encArgs, 'Final audio encode');
     }
 
-    try {
-      await fsp.rename(tmpOut, absOut);
-    } catch {
-      await fsp.rm(absOut, { force: true }).catch(() => {});
-      await fsp.rename(tmpOut, absOut);
-    }
+    // Direct safe atomic rename: never delete `absOut` first, and keep `tmpOut` if rename fails!
+    await replaceFileSafely(tmpOut, absOut);
   } finally {
     await fsp.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
   }
@@ -3280,6 +3438,7 @@ function startRenderJob(bins, spec) {
         return;
       }
 
+      let preserveTempOnError = false;
       try {
         // Atomic verification BEFORE replacing final outputPath!
         job.stage = 'verifying';
@@ -3287,12 +3446,9 @@ function startRenderJob(bins, spec) {
         if (!verified || !verified.bytes || verified.bytes < 1024) {
           throw new Error(`Rendered temp file missing or empty: ${tempPath}`);
         }
-        try {
-          await fsp.rename(tempPath, spec.outPath);
-        } catch {
-          await fsp.rm(spec.outPath, { force: true }).catch(() => {});
-          await fsp.rename(tempPath, spec.outPath);
-        }
+        // Render succeeded and passed verification: NEVER delete tempPath if final rename fails!
+        preserveTempOnError = true;
+        await replaceFileSafely(tempPath, spec.outPath);
 
         const postMux = verified;
         const masterSizeMb = Math.round((postMux.bytes / (1024 * 1024)) * 100) / 100;
@@ -3363,7 +3519,9 @@ function startRenderJob(bins, spec) {
         job.state = 'error';
         job.error = err.message || String(err);
         job.finishedAt = Date.now();
-        await cleanupJobTempArtifacts(tempPath);
+        if (!preserveTempOnError) {
+          await cleanupJobTempArtifacts(tempPath);
+        }
         await persistRenderJob(job);
         reject(err);
       }
@@ -5333,9 +5491,16 @@ async function handleToolCall(name, args = {}) {
       if (!bins.renderCli) throw new Error('bench_project.exe not found in src-tauri/target/release.');
       const absProj = resolveProjectPath(args.projectPath);
       if (!fs.existsSync(absProj)) throw new Error(`Project file not found: ${absProj}`);
+      const projDoc = JSON.parse(await fsp.readFile(absProj, 'utf8'));
       const baseName = path.basename(absProj, path.extname(absProj));
       const profile = args.profile || 'master';
       const outPath = args.outputPath ? resolveProjectPath(args.outputPath) : path.join(os.tmpdir(), `${baseName}_${profile}.mp4`);
+      // Safety Guard: refuse any render destination matching imported source media, proxies, LUTs, or the project file!
+      assertOutputNotOverwritingSources(outPath, projDoc, absProj);
+      if (args.alsoExportAuditPath) {
+        const absAudit = resolveProjectPath(args.alsoExportAuditPath);
+        assertOutputNotOverwritingSources(absAudit, projDoc, absProj, [outPath]);
+      }
       await fsp.mkdir(path.dirname(outPath), { recursive: true });
       const codec = args.codec || 'h264_amf';
       const qp = Number(args.qualityQp ?? (profile === 'audit' ? 25 : 20));

@@ -11,6 +11,7 @@ import {
   revealInExplorer,
   startExport,
 } from '../lib/tauriBridge';
+import { normalizeClientPathKey } from '../lib/projectGuard';
 import type { LosslessEligibility } from '../types/project';
 
 type ResPreset = 'source' | '2160p' | '1440p' | '1080p' | '720p' | 'shorts-1080' | 'shorts-720' | 'audit-qc';
@@ -19,6 +20,8 @@ export const ExportModal: React.FC = () => {
   const show = useEditorStore((s) => s.showExportModal);
   const setShow = useEditorStore((s) => s.setShowExportModal);
   const projectName = useEditorStore((s) => s.projectName);
+  const projectPath = useEditorStore((s) => s.projectPath);
+  const media = useEditorStore((s) => s.media);
   const projectWidth = useEditorStore((s) => s.projectWidth);
   const projectHeight = useEditorStore((s) => s.projectHeight);
   const projectFps = useEditorStore((s) => s.projectFps);
@@ -202,6 +205,31 @@ export const ExportModal: React.FC = () => {
   const handleStart = async () => {
     const outputPath = await pickExportOutputPath(projectName.replace(/[^a-z0-9-_ ]/gi, '_'));
     if (!outputPath) return;
+
+    const outKey = normalizeClientPathKey(outputPath);
+    const conflictingSource = media.find(
+      (m) =>
+        normalizeClientPathKey(m.path) === outKey ||
+        (m.proxyPath && normalizeClientPathKey(m.proxyPath) === outKey)
+    );
+    if (conflictingSource || (projectPath && normalizeClientPathKey(projectPath) === outKey)) {
+      const msg = conflictingSource
+        ? `Refusing to overwrite imported source media "${conflictingSource.name}". Choose a different export file.`
+        : 'Refusing to overwrite the active project file. Choose a different export file.';
+      setExportProgress({
+        status: 'error',
+        progress: 0,
+        fps: 0,
+        speed: '0x',
+        etaSec: null,
+        outputPath,
+        modeUsed: mode === 'lossless' ? 'lossless' : codec,
+        error: msg,
+      });
+      showToast(msg);
+      return;
+    }
+
     setExportProgress({
       status: 'running',
       progress: 0.01,
@@ -215,7 +243,18 @@ export const ExportModal: React.FC = () => {
     try {
       await startExport(buildPayload(outputPath, mode));
     } catch (e) {
-      showToast(`Export error: ${String(e)}`);
+      const msg = String(e);
+      setExportProgress({
+        status: 'error',
+        progress: 0,
+        fps: 0,
+        speed: '0x',
+        etaSec: null,
+        outputPath,
+        modeUsed: mode === 'lossless' ? 'lossless' : codec,
+        error: msg,
+      });
+      showToast(`Export error: ${msg}`);
     }
   };
 
