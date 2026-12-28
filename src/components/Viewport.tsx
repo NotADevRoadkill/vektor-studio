@@ -902,6 +902,7 @@ export const Viewport: React.FC = () => {
                   <>
                     <div className="safe-action" />
                     <div className="safe-title" />
+                    <div className="safe-yt-bottom"><span>YT SCRUBBER (90px)</span></div>
                   </>
                 )}
               </div>

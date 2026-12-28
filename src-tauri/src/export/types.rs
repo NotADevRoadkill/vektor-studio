@@ -196,6 +196,12 @@ pub struct ExportAudioFx {
     pub eq_high_db: f64, // -12..12
     #[serde(default)]
     pub normalize: bool,
+    #[serde(default)]
+    pub de_click: bool,
+    #[serde(default)]
+    pub room_debox_db: f64, // e.g. -3.0 @ 380 Hz
+    #[serde(default)]
+    pub presence_db: f64, // e.g. +3.0 @ 3600 Hz
 }
 
 impl ExportAudioFx {
@@ -206,6 +212,46 @@ impl ExportAudioFx {
             || self.eq_mid_db.abs() > 0.1
             || self.eq_high_db.abs() > 0.1
             || self.normalize
+            || self.de_click
+            || self.room_debox_db.abs() > 0.1
+            || self.presence_db.abs() > 0.1
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportKenBurns {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_one")]
+    pub start_scale: f64,
+    #[serde(default = "default_kb_end_scale")]
+    pub end_scale: f64,
+    #[serde(default)]
+    pub pan_x: f64,
+    #[serde(default)]
+    pub pan_y: f64,
+    #[serde(default)]
+    pub start_pan_x: f64,
+    #[serde(default)]
+    pub start_pan_y: f64,
+    #[serde(default = "default_easing")]
+    pub easing: String, // "linear" | "easeInOut" | "easeOut" | "easeOutBack"
+}
+
+fn default_kb_end_scale() -> f64 {
+    1.05
+}
+
+impl ExportKenBurns {
+    pub fn is_active(&self) -> bool {
+        self.enabled
+            && ((self.end_scale - self.start_scale).abs() > 1e-4
+                || (self.start_scale - 1.0).abs() > 1e-4
+                || self.pan_x.abs() > 1e-4
+                || self.pan_y.abs() > 1e-4
+                || self.start_pan_x.abs() > 1e-4
+                || self.start_pan_y.abs() > 1e-4)
     }
 }
 
@@ -280,6 +326,8 @@ pub struct ExportClip {
     pub color: ExportColorGrade,
     #[serde(default)]
     pub keyframes: ExportKeyframes,
+    #[serde(default)]
+    pub ken_burns: Option<ExportKenBurns>,
     #[serde(default)]
     pub chroma_key: ExportChromaKey,
     #[serde(default)]
@@ -657,14 +705,67 @@ pub struct ExportSeamDividerGraphic {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct ExportLowerThirdPillGraphic {
+    pub title: String,
+    #[serde(default)]
+    pub subtitle: String,
+    #[serde(default = "default_cap_highlight")]
+    pub accent_color: String,
+    #[serde(default = "default_lt_bg")]
+    pub bg_color: String,
+    #[serde(default = "default_lt_bg_alpha")]
+    pub bg_alpha: f64,
+    #[serde(default = "default_cap_primary")]
+    pub title_color: String,
+    #[serde(default = "default_lt_sub_color")]
+    pub subtitle_color: String,
+    #[serde(default)]
+    pub border_color: Option<String>,
+    #[serde(default = "default_lt_anchor")]
+    pub anchor: String, // "bottom-left" | "bottom-center"
+    #[serde(default = "default_lt_bottom_margin")]
+    pub bottom_margin_px: f64, // defaults to 112px @ 1080p (>= 90px YouTube scrubber clearance)
+    #[serde(default = "default_lt_margin_x")]
+    pub margin_x: f64, // 0.05 (5% from left for bottom-left anchor)
+    #[serde(default = "default_font_family")]
+    pub font_family: String,
+    #[serde(default)]
+    pub title_size: f64,
+    #[serde(default)]
+    pub subtitle_size: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ExportGraphicConfig {
-    pub template: String, // "pill-badge" | "freeze-callout" | "seam-divider"
+    pub template: String, // "pill-badge" | "freeze-callout" | "seam-divider" | "lower-third-pill"
     #[serde(default)]
     pub pill: Option<ExportPillBadgeGraphic>,
     #[serde(default)]
     pub callout: Option<ExportFreezeCalloutGraphic>,
     #[serde(default)]
     pub divider: Option<ExportSeamDividerGraphic>,
+    #[serde(default)]
+    pub lower_third: Option<ExportLowerThirdPillGraphic>,
+}
+
+fn default_lt_bg() -> String {
+    "#0F1420".to_string()
+}
+fn default_lt_bg_alpha() -> f64 {
+    0.92
+}
+fn default_lt_sub_color() -> String {
+    "#CBD5E1".to_string()
+}
+fn default_lt_anchor() -> String {
+    "bottom-left".to_string()
+}
+fn default_lt_bottom_margin() -> f64 {
+    112.0
+}
+fn default_lt_margin_x() -> f64 {
+    0.05
 }
 
 fn default_pill_bg() -> String {

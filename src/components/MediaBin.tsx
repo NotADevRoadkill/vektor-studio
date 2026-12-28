@@ -385,6 +385,28 @@ export const MediaBin: React.FC = () => {
             style={{
               textAlign: 'left',
               cursor: 'pointer',
+              borderColor: 'rgba(52, 211, 153, 0.35)',
+              background: 'rgba(52, 211, 153, 0.08)',
+            }}
+            onClick={() => addGraphicClip('lower-third-pill')}
+          >
+            <div className="media-card-top">
+              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontWeight: 600, color: '#34D399' }}>
+                <Sparkles size={13} color="#34D399" />
+                Lower-Third Pill (2×)
+              </span>
+              <Plus size={13} color="#34D399" />
+            </div>
+            <span style={{ fontSize: 10.5, color: 'var(--text-secondary)' }}>
+              Static title + subtitle pill (YT safe)
+            </span>
+          </button>
+
+          <button
+            className="media-card"
+            style={{
+              textAlign: 'left',
+              cursor: 'pointer',
               borderColor: 'rgba(245, 158, 11, 0.35)',
               background: 'rgba(245, 158, 11, 0.08)',
             }}

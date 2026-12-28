@@ -151,6 +151,7 @@ pub fn silent_command(program: &Path) -> Command {
 
 pub fn silent_tokio_command(program: &Path, low_priority: bool) -> tokio::process::Command {
     let mut cmd = tokio::process::Command::new(program);
+    cmd.kill_on_drop(true);
     #[cfg(windows)]
     {
         let flags = if low_priority {

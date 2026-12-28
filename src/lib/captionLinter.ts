@@ -32,6 +32,9 @@ export function lintCaptionsAndGraphics(
   const sortedCaps = [...captions].sort((a, b) => a.startSec - b.startSec);
   const capY = captionStyle.yPosition ?? 0.78;
   const isPortrait = projectHeight > projectWidth;
+  const isLandscape = projectWidth > projectHeight;
+  // 16:9 YouTube desktop/mobile bottom scrubber danger zone: bottom 90px @ 1080p (y > 0.9167)
+  const ytBottomLimit = 1 - 90 / 1080;
 
   if (isPortrait && sortedCaps.length > 0 && (capY > 0.80 || capY < 0.12)) {
     warnings.push({
@@ -39,6 +42,13 @@ export function lintCaptionsAndGraphics(
       severity: 'warn',
       timeSec: sortedCaps[0].startSec,
       message: `Caption Y (${Math.round(capY * 100)}%) intrudes into TikTok/Shorts UI zone (keep within 12%–80%).`,
+    });
+  } else if (isLandscape && sortedCaps.length > 0 && capY > ytBottomLimit) {
+    warnings.push({
+      code: 'SAFE_ZONE_INTRUSION',
+      severity: 'warn',
+      timeSec: sortedCaps[0].startSec,
+      message: `Caption Y (${Math.round(capY * 100)}%) intrudes into 16:9 YouTube bottom scrubber bar (keep bottom clearance >= 90px / y <= 91.7%).`,
     });
   }
 
@@ -51,7 +61,7 @@ export function lintCaptionsAndGraphics(
     }
   }
 
-  // Collect vertical overlay anchors (pill-badge, text, callout cards)
+  // Collect vertical overlay anchors (pill-badge, lower-third-pill, text, callout cards)
   const overlays: { clipId: string; startSec: number; endSec: number; y: number; label: string }[] = [];
   for (const c of clips) {
     if (c.kind === 'text' && c.text) {
@@ -62,6 +72,15 @@ export function lintCaptionsAndGraphics(
         y: c.text.y,
         label: c.name || 'Text',
       });
+      if (isLandscape && c.text.y > ytBottomLimit) {
+        warnings.push({
+          code: 'SAFE_ZONE_INTRUSION',
+          severity: 'warn',
+          clipId: c.id,
+          timeSec: c.startSec,
+          message: `Text "${c.name || c.text.content.slice(0, 18)}" (Y=${Math.round(c.text.y * 100)}%) intrudes into YouTube 90px bottom scrubber bar.`,
+        });
+      }
     } else if (c.kind === 'graphic' && c.graphic?.template === 'pill-badge' && c.graphic.pill) {
       overlays.push({
         clipId: c.id,
@@ -70,6 +89,35 @@ export function lintCaptionsAndGraphics(
         y: c.graphic.pill.yPosition,
         label: c.name || 'Pill Badge',
       });
+      if (isLandscape && c.graphic.pill.yPosition > ytBottomLimit - 0.03) {
+        warnings.push({
+          code: 'SAFE_ZONE_INTRUSION',
+          severity: 'warn',
+          clipId: c.id,
+          timeSec: c.startSec,
+          message: `Pill "${c.name || 'Pill Badge'}" (Y=${Math.round(c.graphic.pill.yPosition * 100)}%) intrudes into YouTube 90px bottom scrubber bar.`,
+        });
+      }
+    } else if (c.kind === 'graphic' && c.graphic?.template === 'lower-third-pill' && c.graphic.lowerThird) {
+      const lt = c.graphic.lowerThird;
+      const bottomPx = lt.bottomMarginPx ?? 112;
+      const centerY = Math.max(0.05, Math.min(0.95, 1 - (bottomPx + 42) / 1080));
+      overlays.push({
+        clipId: c.id,
+        startSec: c.startSec,
+        endSec: c.startSec + c.durationSec,
+        y: centerY,
+        label: c.name || lt.title || 'Lower-Third Pill',
+      });
+      if (isLandscape && bottomPx < 90) {
+        warnings.push({
+          code: 'SAFE_ZONE_INTRUSION',
+          severity: 'warn',
+          clipId: c.id,
+          timeSec: c.startSec,
+          message: `Lower-third "${lt.title}" bottomMarginPx (${Math.round(bottomPx)}px) is below YouTube's 90px scrubber safe clearance.`,
+        });
+      }
     } else if (c.kind === 'graphic' && c.graphic?.template === 'freeze-callout' && c.graphic.callout) {
       const co = c.graphic.callout;
       const pr = co.panelRect;
@@ -84,9 +132,9 @@ export function lintCaptionsAndGraphics(
           y: cardCenterY,
           label: c.name || 'Callout Card',
         });
+        const cardBot = mapY(co.card.y + co.card.h);
+        const cardRight = mapX(co.card.x + co.card.w);
         if (isPortrait) {
-          const cardBot = mapY(co.card.y + co.card.h);
-          const cardRight = mapX(co.card.x + co.card.w);
           if (cardBot > 0.80 || cardRight > 0.86) {
             warnings.push({
               code: 'SAFE_ZONE_INTRUSION',
@@ -96,6 +144,14 @@ export function lintCaptionsAndGraphics(
               message: `Callout card "${c.name}" intrudes into TikTok/Shorts safe zone (bot=${Math.round(cardBot * 100)}%, right=${Math.round(cardRight * 100)}%).`,
             });
           }
+        } else if (isLandscape && cardBot > ytBottomLimit) {
+          warnings.push({
+            code: 'SAFE_ZONE_INTRUSION',
+            severity: 'warn',
+            clipId: c.id,
+            timeSec: c.startSec,
+            message: `Callout card "${c.name}" (bot=${Math.round(cardBot * 100)}%) intrudes into YouTube 90px bottom scrubber bar.`,
+          });
         }
       }
       if (isPortrait && co.spotlight) {

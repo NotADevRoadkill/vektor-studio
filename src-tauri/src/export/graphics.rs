@@ -1,7 +1,7 @@
 use crate::error::{VektorError, VektorResult};
 use crate::export::types::{
     ExportCalloutCardSpec, ExportFreezeCalloutGraphic, ExportGraphicConfig,
-    ExportPillBadgeGraphic, ExportSeamDividerGraphic,
+    ExportLowerThirdPillGraphic, ExportPillBadgeGraphic, ExportSeamDividerGraphic,
 };
 use crate::system::fonts::resolve_raw_font_path;
 use ab_glyph::{Font, FontArc, PxScale, ScaleFont};
@@ -101,6 +101,11 @@ pub fn render_or_get_cached_graphic(
                 draw_seam_divider(&mut hi, div);
             }
         }
+        "lower-third-pill" => {
+            if let Some(ref lt) = spec.lower_third {
+                draw_lower_third_pill(&mut hi, lt, canvas_w as f32 * 2.0, canvas_h as f32 * 2.0);
+            }
+        }
         _ => {}
     }
 
@@ -168,6 +173,35 @@ fn compute_graphic_box(spec: &ExportGraphicConfig, cw: u32, ch: u32) -> (u32, u3
             } else {
                 ((cw / 2) * 2, (ch / 2) * 2, 0, 0, false)
             }
+        }
+        "lower-third-pill" => {
+            let lt = spec.lower_third.as_ref();
+            let scale_h = (ch as f64 / 1080.0).clamp(0.4, 4.0);
+            let has_sub = lt.map(|l| !l.subtitle.trim().is_empty()).unwrap_or(false);
+            let title_fs = lt
+                .map(|l| if l.title_size > 8.0 { l.title_size } else { 34.0 })
+                .unwrap_or(34.0)
+                * scale_h;
+            let sub_fs = lt
+                .map(|l| if l.subtitle_size > 8.0 { l.subtitle_size } else { 21.0 })
+                .unwrap_or(21.0)
+                * scale_h;
+            let pill_h = if has_sub {
+                title_fs * 1.25 + sub_fs * 1.25 + 34.0 * scale_h
+            } else {
+                title_fs * 1.28 + 32.0 * scale_h
+            };
+            let shadow_pad = (24.0 * scale_h).ceil();
+            let box_h = ((((pill_h + shadow_pad * 2.0).ceil() as u32).clamp(64, ch / 2)) / 2) * 2;
+            let box_w = (cw / 2) * 2;
+            let bottom_margin = lt
+                .map(|l| l.bottom_margin_px.clamp(0.0, 480.0))
+                .unwrap_or(112.0)
+                * scale_h;
+            // Visual pill bottom sits at `ch - bottom_margin`
+            let oy = ((ch as f64 - bottom_margin - pill_h - shadow_pad).round() as i32)
+                .clamp(0, (ch.saturating_sub(box_h)) as i32);
+            (box_w, box_h, 0, oy, false)
         }
         _ => ((cw / 2) * 2, (ch / 2) * 2, 0, 0, false),
     }
@@ -970,6 +1004,173 @@ fn draw_seam_divider(canvas: &mut RgbaCanvas, div: &ExportSeamDividerGraphic) {
     }
 }
 
+fn draw_lower_third_pill(
+    canvas: &mut RgbaCanvas,
+    lt: &ExportLowerThirdPillGraphic,
+    canvas_w_2x: f32,
+    canvas_h_2x: f32,
+) {
+    let scale_h = (canvas_h_2x / 2160.0).clamp(0.4, 4.0);
+    let bold_font = load_font(&lt.font_family, true)
+        .or_else(|| load_font("Segoe UI", true))
+        .or_else(|| load_font("Arial", true));
+    let reg_font = load_font(&lt.font_family, false)
+        .or_else(|| load_font("Segoe UI", false))
+        .or_else(|| bold_font.clone());
+
+    let title = lt.title.trim();
+    let subtitle = lt.subtitle.trim();
+    let has_sub = !subtitle.is_empty();
+
+    let mut title_px = if lt.title_size > 8.0 {
+        lt.title_size as f32 * 2.0 * scale_h
+    } else {
+        68.0 * scale_h
+    };
+    let mut sub_px = if lt.subtitle_size > 8.0 {
+        lt.subtitle_size as f32 * 2.0 * scale_h
+    } else {
+        42.0 * scale_h
+    };
+
+    let accent_w = 12.0 * scale_h;
+    let accent_gap = 28.0 * scale_h;
+    let pad_left = 34.0 * scale_h;
+    let pad_right = 46.0 * scale_h;
+    let pad_y = 28.0 * scale_h;
+    let max_pill_w = canvas_w_2x * 0.86;
+    let max_text_w = (max_pill_w - pad_left - accent_w - accent_gap - pad_right).max(160.0);
+
+    let mut title_w = bold_font
+        .as_ref()
+        .map(|f| measure_text_width(f, title, title_px))
+        .unwrap_or(title.len() as f32 * title_px * 0.55);
+    if title_w > max_text_w && title_w > 1.0 {
+        let k = max_text_w / title_w;
+        title_px = (title_px * k).max(28.0 * scale_h);
+        title_w = bold_font
+            .as_ref()
+            .map(|f| measure_text_width(f, title, title_px))
+            .unwrap_or(max_text_w);
+    }
+
+    let mut sub_w = if has_sub {
+        reg_font
+            .as_ref()
+            .map(|f| measure_text_width(f, subtitle, sub_px))
+            .unwrap_or(subtitle.len() as f32 * sub_px * 0.52)
+    } else {
+        0.0
+    };
+    if has_sub && sub_w > max_text_w && sub_w > 1.0 {
+        let k = max_text_w / sub_w;
+        sub_px = (sub_px * k).max(22.0 * scale_h);
+        sub_w = reg_font
+            .as_ref()
+            .map(|f| measure_text_width(f, subtitle, sub_px))
+            .unwrap_or(max_text_w);
+    }
+
+    let content_w = title_w.max(sub_w).max(120.0 * scale_h);
+    let pill_w = (pad_left + accent_w + accent_gap + content_w + pad_right).min(max_pill_w);
+    let pill_h = if has_sub {
+        (title_px * 1.22 + sub_px * 1.20 + pad_y * 2.0).min(canvas.h as f32 - 36.0 * scale_h)
+    } else {
+        (title_px * 1.24 + pad_y * 2.0).min(canvas.h as f32 - 36.0 * scale_h)
+    };
+
+    let is_center = lt.anchor.eq_ignore_ascii_case("bottom-center")
+        || lt.anchor.eq_ignore_ascii_case("center");
+    let margin_x = lt.margin_x.clamp(0.02, 0.35) as f32;
+    let cx = if is_center {
+        canvas.w as f32 * 0.5
+    } else {
+        margin_x * canvas.w as f32 + pill_w * 0.5
+    };
+    let cy = canvas.h as f32 * 0.5;
+    let hx = pill_w * 0.5;
+    let hy = pill_h * 0.5;
+    let radius = (hy * 0.42).clamp(24.0 * scale_h, hy);
+
+    let bg_rgb = parse_hex_rgb(&lt.bg_color, (15, 20, 32));
+    let bg_a = lt.bg_alpha.clamp(0.2, 1.0) as f32;
+    let accent_rgb = parse_hex_rgb(&lt.accent_color, (250, 204, 21));
+    let title_rgb = parse_hex_rgb(&lt.title_color, (255, 255, 255));
+    let sub_rgb = parse_hex_rgb(&lt.subtitle_color, (203, 213, 225));
+    let border_rgb = lt
+        .border_color
+        .as_deref()
+        .map(|h| parse_hex_rgb(h, (255, 255, 255)))
+        .unwrap_or((255, 255, 255));
+    let border_alpha = if lt.border_color.is_some() { 0.85f32 } else { 0.18f32 };
+    let border_w = 3.0 * scale_h;
+
+    let accent_cx = (cx - hx) + pad_left + accent_w * 0.5;
+    let accent_hy = (hy - pad_y * 0.65).max(16.0 * scale_h);
+    let accent_hx = accent_w * 0.5;
+    let shadow_sigma = 18.0 * scale_h;
+
+    let pad_bb = (shadow_sigma * 2.5 + 8.0) as i32;
+    let min_x = ((cx - hx) as i32 - pad_bb).max(0);
+    let max_x = ((cx + hx) as i32 + pad_bb).min(canvas.w as i32 - 1);
+    let min_y = ((cy - hy) as i32 - pad_bb).max(0);
+    let max_y = ((cy + hy) as i32 + pad_bb).min(canvas.h as i32 - 1);
+
+    for y in min_y..=max_y {
+        let py = y as f32 + 0.5;
+        for x in min_x..=max_x {
+            let px = x as f32 + 0.5;
+            let d = sd_rounded_box(px, py, cx, cy, hx, hy, radius);
+            if d > -2.0 && d < shadow_sigma * 2.5 {
+                let d_sh = sd_rounded_box(px, py - 8.0 * scale_h, cx, cy, hx, hy, radius).max(0.0);
+                let sa = (-d_sh / shadow_sigma).exp() * 0.48;
+                canvas.blend_pixel(x, y, 0, 0, 0, sa);
+            }
+            if d <= 1.0 {
+                let cov = (0.5 - d).clamp(0.0, 1.0);
+                canvas.blend_pixel(x, y, bg_rgb.0, bg_rgb.1, bg_rgb.2, cov * bg_a);
+            }
+            let bd = (d + border_w * 0.5).abs() - border_w * 0.5;
+            if bd <= 1.0 {
+                let bc = (0.5 - bd).clamp(0.0, 1.0);
+                canvas.blend_pixel(x, y, border_rgb.0, border_rgb.1, border_rgb.2, bc * border_alpha);
+            }
+            let da = sd_rounded_box(px, py, accent_cx, cy, accent_hx, accent_hy, accent_hx);
+            if da <= 1.0 {
+                let ac = (0.5 - da).clamp(0.0, 1.0);
+                canvas.blend_pixel(x, y, accent_rgb.0, accent_rgb.1, accent_rgb.2, ac);
+            }
+        }
+    }
+
+    let text_x = (cx - hx) + pad_left + accent_w + accent_gap;
+    if let Some(ref bf) = bold_font {
+        let sc_t = bf.as_scaled(PxScale::from(title_px));
+        if has_sub {
+            let gap_y = 6.0 * scale_h;
+            let total_h = title_px * 1.10 + gap_y + sub_px * 1.05;
+            let top_y = cy - total_h * 0.5;
+            let title_base = top_y + title_px * 0.52 + (sc_t.ascent() + sc_t.descent()) * 0.36;
+            draw_stroked_text(
+                canvas, bf, title, text_x, title_base, title_px, title_rgb, (0, 0, 0), 1, 2,
+            );
+            if let Some(ref rf) = reg_font {
+                let sc_s = rf.as_scaled(PxScale::from(sub_px));
+                let sub_base =
+                    top_y + title_px * 1.10 + gap_y + sub_px * 0.48 + (sc_s.ascent() + sc_s.descent()) * 0.36;
+                draw_stroked_text(
+                    canvas, rf, subtitle, text_x, sub_base, sub_px, sub_rgb, (0, 0, 0), 0, 1,
+                );
+            }
+        } else {
+            let title_base = cy + (sc_t.ascent() + sc_t.descent()) * 0.40;
+            draw_stroked_text(
+                canvas, bf, title, text_x, title_base, title_px, title_rgb, (0, 0, 0), 1, 2,
+            );
+        }
+    }
+}
+
 fn write_png_atomic(path: &Path, width: u32, height: u32, rgba: &[u8]) -> VektorResult<()> {
     let tmp = path.with_extension(format!("png.tmp_{}", uuid::Uuid::new_v4()));
     {
@@ -1023,6 +1224,7 @@ mod tests {
             }),
             callout: None,
             divider: None,
+            lower_third: None,
         };
         let r1 = render_or_get_cached_graphic(&pill, 1080, 1920).unwrap();
         assert!(r1.png_path.is_file());
@@ -1074,6 +1276,7 @@ mod tests {
                 panel_rect: Some(ExportViewportMask { x: 0.0, y: 0.3833, w: 1.0, h: 0.6167 }),
             }),
             divider: None,
+            lower_third: None,
         };
         let rc = render_or_get_cached_graphic(&callout, 1080, 1920).unwrap();
         assert!(rc.png_path.is_file());
@@ -1091,10 +1294,40 @@ mod tests {
                 color: "#FACC15".into(),
                 shadow_px: 4.0,
             }),
+            lower_third: None,
         };
         let rd = render_or_get_cached_graphic(&div, 1080, 1920).unwrap();
         assert!(rd.png_path.is_file());
         assert_eq!(rd.width, 1080);
         assert!(rd.height <= 40);
+
+        let lt = ExportGraphicConfig {
+            template: "lower-third-pill".into(),
+            pill: None,
+            callout: None,
+            divider: None,
+            lower_third: Some(ExportLowerThirdPillGraphic {
+                title: "Magic: The Gathering".into(),
+                subtitle: "Alpha Edition · 1993".into(),
+                accent_color: "#FACC15".into(),
+                bg_color: "#0F1420".into(),
+                bg_alpha: 0.92,
+                title_color: "#FFFFFF".into(),
+                subtitle_color: "#CBD5E1".into(),
+                border_color: None,
+                anchor: "bottom-left".into(),
+                bottom_margin_px: 112.0,
+                margin_x: 0.05,
+                font_family: "Segoe UI".into(),
+                title_size: 0.0,
+                subtitle_size: 0.0,
+            }),
+        };
+        let rlt = render_or_get_cached_graphic(&lt, 1920, 1080).unwrap();
+        assert!(rlt.png_path.is_file());
+        assert_eq!(rlt.width, 1920);
+        assert!(rlt.offset_y + (rlt.height as i32) <= 1080);
+        // Bottom edge stays safely above YouTube's 90px scrubber bar (offset_y + height - shadow_pad <= 990)
+        assert!(rlt.offset_y + (rlt.height as i32) - 24 <= 990);
     }
 }

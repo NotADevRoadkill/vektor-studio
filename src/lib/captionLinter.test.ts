@@ -3,6 +3,7 @@ import { lintCaptionsAndGraphics } from './captionLinter';
 import {
   defaultCaptionStyle,
   defaultColorGrade,
+  defaultLowerThirdGraphic,
   defaultPillGraphic,
   defaultTransform,
   type TimelineClip,
@@ -85,5 +86,38 @@ describe('lintCaptionsAndGraphics', () => {
     ];
     const warnings = lintCaptionsAndGraphics(captions, style, [], 1080, 1920);
     expect(warnings).toHaveLength(0);
+  });
+
+  it('flags 16:9 YouTube bottom 90px scrubber intrusions and passes compliant lower-third pills', () => {
+    const unsafeLt = makeClip({
+      id: 'lt_low',
+      trackId: 'v3',
+      kind: 'graphic',
+      name: 'Low Third',
+      startSec: 0,
+      durationSec: 4,
+      graphic: {
+        template: 'lower-third-pill',
+        lowerThird: {
+          ...defaultLowerThirdGraphic().lowerThird!,
+          bottomMarginPx: 50, // < 90px YouTube scrubber clearance!
+        },
+      },
+    });
+    const safeLt = makeClip({
+      id: 'lt_safe',
+      trackId: 'v3',
+      kind: 'graphic',
+      name: 'Safe Third',
+      startSec: 5,
+      durationSec: 4,
+      graphic: defaultLowerThirdGraphic(), // 112px >= 90px!
+    });
+
+    const lowWarnings = lintCaptionsAndGraphics([], defaultCaptionStyle('clean-auto'), [unsafeLt], 1920, 1080);
+    expect(lowWarnings.some((w) => w.code === 'SAFE_ZONE_INTRUSION')).toBe(true);
+
+    const safeWarnings = lintCaptionsAndGraphics([], defaultCaptionStyle('clean-auto'), [safeLt], 1920, 1080);
+    expect(safeWarnings).toHaveLength(0);
   });
 });

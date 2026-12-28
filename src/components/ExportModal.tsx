@@ -48,12 +48,21 @@ export const ExportModal: React.FC = () => {
 
   const buildPayload = (outputPath: string, chosenMode: 'lossless' | 'smart' | 'encode') => {
     const isAudit = resPreset === 'audit-qc';
-    const isPortrait = projectHeight > projectWidth;
+    const computeAuditDims = (pw: number, ph: number): [number, number] => {
+      if (pw === ph) return [720, 720];
+      const ar = pw / Math.max(1, ph);
+      if (pw > ph) {
+        if (Math.abs(ar - 16 / 9) < 0.05) return [1280, 720];
+        return [Math.round(Math.max(360, Math.min(1280, 720 * ar)) / 2) * 2, 720];
+      }
+      if (Math.abs(1 / ar - 16 / 9) < 0.05) return [720, 1280];
+      return [720, Math.round(Math.max(360, Math.min(1280, 720 / ar)) / 2) * 2];
+    };
     const dims: Record<ResPreset, [number, number]> = {
       source: [projectWidth, projectHeight],
       'shorts-1080': [1080, 1920],
       'shorts-720': [720, 1280],
-      'audit-qc': isPortrait ? [720, 1280] : [1280, 720],
+      'audit-qc': computeAuditDims(projectWidth, projectHeight),
       '2160p': [3840, 2160],
       '1440p': [2560, 1440],
       '1080p': [1920, 1080],
@@ -123,6 +132,7 @@ export const ExportModal: React.FC = () => {
           rotation: c.keyframes.rotation ?? [],
           opacity: c.keyframes.opacity ?? [],
         },
+        kenBurns: c.kenBurns ?? null,
         chromaKey: c.chromaKey ?? {
           enabled: false,
           color: '#00B140',

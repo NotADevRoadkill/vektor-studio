@@ -75,6 +75,7 @@ export const Inspector: React.FC = () => {
   }, [systemFonts]);
 
   const updateClipTransform = useEditorStore((s) => s.updateClipTransform);
+  const updateClipKenBurns = useEditorStore((s) => s.updateClipKenBurns);
   const updateClipColor = useEditorStore((s) => s.updateClipColor);
   const updateClipChromaKey = useEditorStore((s) => s.updateClipChromaKey);
   const updateClipMask = useEditorStore((s) => s.updateClipMask);
@@ -382,6 +383,102 @@ export const Inspector: React.FC = () => {
                     </div>
                   ))}
                 </div>
+
+                {(clip.kind === 'video' || clip.kind === 'image') && (() => {
+                  const kb = clip.kenBurns;
+                  const kbOn = Boolean(kb && kb.enabled !== false);
+                  return (
+                    <div className="inspector-section">
+                      <div className="section-title">
+                        <span>Ken Burns (Sub-Pixel)</span>
+                        <input
+                          type="checkbox"
+                          checked={kbOn}
+                          onChange={(e) =>
+                            e.target.checked
+                              ? updateClipKenBurns(
+                                  clip.id,
+                                  {
+                                    enabled: true,
+                                    startScale: kb?.startScale ?? 1.0,
+                                    endScale: kb?.endScale ?? 1.05,
+                                    panX: kb?.panX ?? 0,
+                                    panY: kb?.panY ?? 0,
+                                    easing: kb?.easing ?? 'linear',
+                                  },
+                                  true
+                                )
+                              : updateClipKenBurns(clip.id, null, true)
+                          }
+                        />
+                      </div>
+                      {kbOn && kb && (
+                        <>
+                          <div className="param-row">
+                            <span className="param-label">Start Scale</span>
+                            <input
+                              type="range"
+                              className="studio-range"
+                              min={0.8}
+                              max={2.0}
+                              step={0.01}
+                              value={kb.startScale}
+                              onPointerDown={beginBatchEdit}
+                              onPointerUp={(e) => { endBatchEdit(); e.currentTarget.blur(); }}
+                              onChange={(e) => updateClipKenBurns(clip.id, { startScale: Number(e.target.value) })}
+                            />
+                            <span className="param-val mono">{Math.round(kb.startScale * 100)}%</span>
+                          </div>
+                          <div className="param-row">
+                            <span className="param-label">End Scale</span>
+                            <input
+                              type="range"
+                              className="studio-range"
+                              min={0.8}
+                              max={2.0}
+                              step={0.01}
+                              value={kb.endScale}
+                              onPointerDown={beginBatchEdit}
+                              onPointerUp={(e) => { endBatchEdit(); e.currentTarget.blur(); }}
+                              onChange={(e) => updateClipKenBurns(clip.id, { endScale: Number(e.target.value) })}
+                            />
+                            <span className="param-val mono">{Math.round(kb.endScale * 100)}%</span>
+                          </div>
+                          <div className="param-row">
+                            <span className="param-label">Pan X</span>
+                            <input
+                              type="range"
+                              className="studio-range"
+                              min={-0.3}
+                              max={0.3}
+                              step={0.005}
+                              value={kb.panX ?? 0}
+                              onPointerDown={beginBatchEdit}
+                              onPointerUp={(e) => { endBatchEdit(); e.currentTarget.blur(); }}
+                              onChange={(e) => updateClipKenBurns(clip.id, { panX: Number(e.target.value) })}
+                            />
+                            <span className="param-val mono">{Math.round((kb.panX ?? 0) * 100)}%</span>
+                          </div>
+                          <div className="param-row">
+                            <span className="param-label">Pan Y</span>
+                            <input
+                              type="range"
+                              className="studio-range"
+                              min={-0.3}
+                              max={0.3}
+                              step={0.005}
+                              value={kb.panY ?? 0}
+                              onPointerDown={beginBatchEdit}
+                              onPointerUp={(e) => { endBatchEdit(); e.currentTarget.blur(); }}
+                              onChange={(e) => updateClipKenBurns(clip.id, { panY: Number(e.target.value) })}
+                            />
+                            <span className="param-val mono">{Math.round((kb.panY ?? 0) * 100)}%</span>
+                          </div>
+                        </>
+                      )}
+                    </div>
+                  );
+                })()}
 
                 {(clip.kind === 'video' ||
                   clip.kind === 'image' ||
@@ -1010,6 +1107,81 @@ export const Inspector: React.FC = () => {
                               }
                             />
                             <span className="param-val mono" style={{ flex: 1 }}>{d.color.toUpperCase()}</span>
+                          </div>
+                        </>
+                      );
+                    })()}
+                    {clip.graphic.template === 'lower-third-pill' && clip.graphic.lowerThird && (() => {
+                      const lt = clip.graphic.lowerThird!;
+                      return (
+                        <>
+                          <input
+                            className="studio-input"
+                            placeholder="Title"
+                            value={lt.title}
+                            onFocus={beginBatchEdit}
+                            onBlur={endBatchEdit}
+                            onChange={(e) =>
+                              updateClipGraphic(clip.id, { lowerThird: { ...lt, title: e.target.value } })
+                            }
+                          />
+                          <input
+                            className="studio-input"
+                            placeholder="Subtitle"
+                            value={lt.subtitle ?? ''}
+                            onFocus={beginBatchEdit}
+                            onBlur={endBatchEdit}
+                            onChange={(e) =>
+                              updateClipGraphic(clip.id, { lowerThird: { ...lt, subtitle: e.target.value } })
+                            }
+                          />
+                          <div className="param-row">
+                            <span className="param-label">Anchor</span>
+                            <select
+                              className="studio-select"
+                              style={{ padding: '3px 6px' }}
+                              value={lt.anchor ?? 'bottom-left'}
+                              onChange={(e) =>
+                                updateClipGraphic(
+                                  clip.id,
+                                  { lowerThird: { ...lt, anchor: e.target.value as 'bottom-left' | 'bottom-center' } },
+                                  true
+                                )
+                              }
+                            >
+                              <option value="bottom-left">Bottom Left</option>
+                              <option value="bottom-center">Bottom Center</option>
+                            </select>
+                          </div>
+                          <div className="param-row">
+                            <span className="param-label">Bottom px</span>
+                            <input
+                              type="range"
+                              className="studio-range"
+                              min={40}
+                              max={320}
+                              step={2}
+                              value={lt.bottomMarginPx ?? 112}
+                              onPointerDown={beginBatchEdit}
+                              onPointerUp={(e) => { endBatchEdit(); e.currentTarget.blur(); }}
+                              onChange={(e) =>
+                                updateClipGraphic(clip.id, {
+                                  lowerThird: { ...lt, bottomMarginPx: Number(e.target.value) },
+                                })
+                              }
+                            />
+                            <span className="param-val mono">{Math.round(lt.bottomMarginPx ?? 112)}px</span>
+                          </div>
+                          <div className="param-row">
+                            <span className="param-label">Accent</span>
+                            <input
+                              type="color"
+                              value={lt.accentColor}
+                              onChange={(e) =>
+                                updateClipGraphic(clip.id, { lowerThird: { ...lt, accentColor: e.target.value } }, true)
+                              }
+                            />
+                            <span className="param-val mono" style={{ flex: 1 }}>{lt.accentColor.toUpperCase()}</span>
                           </div>
                         </>
                       );

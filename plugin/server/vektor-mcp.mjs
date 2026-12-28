@@ -1,14 +1,15 @@
 #!/usr/bin/env node
 /**
- * Vektor Studio MCP Server v0.3.0 (Stdio, JSON-RPC 2.0, zero external dependencies).
+ * Vektor Studio MCP Server v0.5.0 (Stdio, JSON-RPC 2.0, zero external dependencies).
  * Full Tier 1 & Tier 2 production suite tuned for Ryzen 3 5300U + Vega 6 (VCN 2.0) + 8 GB RAM:
- * - Original-audio-guarded 1440p60 VP9 section download with exact PTS sync (<= 10ms)
- * - Fast <2s RMS speech-valley & scream-beat analyzer
- * - Native 2x-supersampled declarative graphics (pill-badge, freeze-callout, seam-divider)
- * - Transactional batch timeline authoring (`vektor_apply_timeline`) with schema & caption linting
- * - 1-click single-source 9:16 split-screen with pure-YUV `viewportMask` containment
- * - 19 curated Meme/Gaming SFX + 5 loopable royalty-free BGM beds + Auto-Silence-Drop
- * - Audit QC render profile (`720x1280@30fps <15MB`) & TikTok/Shorts safe-zone burn-in
+ * - True floating-point sub-pixel transforms & first-class `kenBurns` motion (zero integer jitter)
+ * - Infinite-duration static images (zero 5.0s loop seam) + identity full-frame fast-path
+ * - Same-track V2+ `xfade` cross-dissolves (zero V1 bleed-through)
+ * - Async long-form renders (`vektor_render_project` `async: true` + `vektor_render_status`),
+ *   atomic output replacement, and full Windows process-tree orphan cleanup
+ * - Streaming line-by-line `ebur128` LUFS parser (zero 256 KB truncation on long streams) & aspect-aware `audit`
+ * - Isolated 3-pass `vektor_clean_dialogue` (crash-safe Windows `arnndn` + `adeclick` + room debox + presence)
+ * - 16:9 YouTube 90px bottom scrubber safe-zone linting/overlays + 2x-supersampled `lower-third-pill` graphic
  */
 
 import fs from 'node:fs';
@@ -17,7 +18,7 @@ import path from 'node:path';
 import os from 'node:os';
 import crypto from 'node:crypto';
 import http from 'node:http';
-import { execFile, spawn } from 'node:child_process';
+import { execFile, spawn, spawnSync } from 'node:child_process';
 import { promisify } from 'node:util';
 
 const execFileAsync = promisify(execFile);
@@ -28,6 +29,131 @@ const LOCAL_APP = process.env.LOCALAPPDATA || os.tmpdir();
 const RUNTIME_JSON = path.join(LOCAL_APP, 'com.vektor.studio', 'runtime.json');
 const SFX_ROOT = path.join(LOCAL_APP, 'com.vektor.studio', 'sfx');
 const BGM_ROOT = path.join(LOCAL_APP, 'com.vektor.studio', 'bgm');
+const RENDER_JOBS_DIR = path.join(LOCAL_APP, 'com.vektor.studio', 'render_jobs');
+const RNNOISE_MODELS_DIR = path.join(LOCAL_APP, 'com.vektor.studio', 'models', 'rnnoise');
+const INFINITE_IMAGE_DURATION_SEC = 86400;
+
+const ACTIVE_CHILDREN = new Set();
+const RENDER_JOBS = new Map();
+
+function trackChild(child) {
+  if (!child) return child;
+  ACTIVE_CHILDREN.add(child);
+  const untrack = () => ACTIVE_CHILDREN.delete(child);
+  child.once('exit', untrack);
+  child.once('close', untrack);
+  child.once('error', untrack);
+  return child;
+}
+
+function killProcessTreeSync(pid) {
+  if (!pid || !Number.isFinite(pid)) return;
+  try {
+    if (process.platform === 'win32') {
+      spawnSync('taskkill', ['/PID', String(pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' });
+    } else {
+      try { process.kill(-pid, 'SIGKILL'); } catch { process.kill(pid, 'SIGKILL'); }
+    }
+  } catch { /* already exited */ }
+}
+
+async function killProcessTree(pid) {
+  if (!pid || !Number.isFinite(pid)) return;
+  if (process.platform === 'win32') {
+    await new Promise((resolve) => {
+      const killer = spawn('taskkill', ['/PID', String(pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' });
+      killer.on('error', () => {
+        try { process.kill(pid, 'SIGKILL'); } catch { /* ignore */ }
+        resolve();
+      });
+      killer.on('close', () => resolve());
+    });
+  } else {
+    try { process.kill(-pid, 'SIGKILL'); } catch {
+      try { process.kill(pid, 'SIGKILL'); } catch { /* ignore */ }
+    }
+  }
+}
+
+function cleanupAllChildrenSync() {
+  for (const child of [...ACTIVE_CHILDREN]) {
+    if (child && child.pid && child.exitCode === null && !child.killed) {
+      killProcessTreeSync(child.pid);
+    }
+  }
+  ACTIVE_CHILDREN.clear();
+}
+
+process.on('exit', cleanupAllChildrenSync);
+for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP']) {
+  process.on(sig, () => {
+    cleanupAllChildrenSync();
+    process.exit(0);
+  });
+}
+
+function computeAuditDims(srcW, srcH) {
+  const w = Math.max(16, Math.round(Number(srcW) || 1920));
+  const h = Math.max(16, Math.round(Number(srcH) || 1080));
+  if (w === h) return { width: 720, height: 720 };
+  const ar = w / h;
+  if (w > h) {
+    if (Math.abs(ar - 16 / 9) < 0.05) return { width: 1280, height: 720 };
+    const aw = Math.floor(clampNum(Math.round(720 * ar), 360, 1280) / 2) * 2;
+    return { width: aw, height: 720 };
+  }
+  if (Math.abs(1 / ar - 16 / 9) < 0.05) return { width: 720, height: 1280 };
+  const ah = Math.floor(clampNum(Math.round(720 / ar), 360, 1280) / 2) * 2;
+  return { width: 720, height: ah };
+}
+
+function escapeFfmpegFilterPath(filePath) {
+  return String(filePath).replace(/\\/g, '/').replace(/:/g, '\\:').replace(/'/g, "\\'");
+}
+
+const RNNOISE_MODEL_URLS = {
+  bd: 'https://raw.githubusercontent.com/GregorR/rnnoise-models/master/beguiling-drafter-2018-08-30/bd.rnnn',
+  sh: 'https://raw.githubusercontent.com/GregorR/rnnoise-models/master/somnolent-hogwash-2018-09-01/sh.rnnn',
+};
+
+async function ensureRnnoiseModel(modelArg = 'bd') {
+  const raw = String(modelArg || 'bd').trim();
+  if (raw.toLowerCase().endsWith('.rnnn')) {
+    const abs = path.isAbsolute(raw) ? raw : path.resolve(WORKSPACE, raw);
+    if (fs.existsSync(abs) && fs.statSync(abs).size > 1024) {
+      return { modelId: path.basename(abs, '.rnnn'), modelPath: abs, source: 'custom' };
+    }
+    throw new Error(`Custom RNNoise model not found: ${abs}`);
+  }
+  const id = raw.toLowerCase() === 'sh' ? 'sh' : 'bd';
+  const candidates = [
+    path.join(WORKSPACE, 'tools', 'models', 'rnnoise', `${id}.rnnn`),
+    path.join(RNNOISE_MODELS_DIR, `${id}.rnnn`),
+  ];
+  for (const p of candidates) {
+    if (fs.existsSync(p) && fs.statSync(p).size > 1024) {
+      return { modelId: id, modelPath: p, source: 'local-cache' };
+    }
+  }
+  const url = RNNOISE_MODEL_URLS[id];
+  if (url && typeof fetch === 'function') {
+    try {
+      await fsp.mkdir(RNNOISE_MODELS_DIR, { recursive: true });
+      const res = await fetch(url, { signal: AbortSignal.timeout(25_000) });
+      if (res.ok) {
+        const buf = Buffer.from(await res.arrayBuffer());
+        if (buf.byteLength > 1024) {
+          const dest = path.join(RNNOISE_MODELS_DIR, `${id}.rnnn`);
+          const tmp = `${dest}.tmp_${process.pid}`;
+          await fsp.writeFile(tmp, buf);
+          await fsp.rename(tmp, dest);
+          return { modelId: id, modelPath: dest, source: 'auto-downloaded' };
+        }
+      }
+    } catch { /* fall through to afftdn fallback */ }
+  }
+  return { modelId: id, modelPath: null, source: 'missing' };
+}
 
 const AUDIO_EXTS = new Set(['mp3', 'flac', 'wav', 'aac', 'm4a', 'ogg', 'opus', 'wma', 'aiff']);
 const IMAGE_EXTS = new Set(['png', 'jpg', 'jpeg', 'webp', 'bmp', 'gif']);
@@ -460,7 +586,54 @@ function defaultMask() {
 }
 
 function defaultAudioFx() {
-  return { denoise: 0, highpassHz: 0, eqLowDb: 0, eqMidDb: 0, eqHighDb: 0, normalize: false };
+  return {
+    denoise: 0,
+    highpassHz: 0,
+    eqLowDb: 0,
+    eqMidDb: 0,
+    eqHighDb: 0,
+    normalize: false,
+    deClick: false,
+    roomDeboxDb: 0,
+    presenceDb: 0,
+  };
+}
+
+function normalizeKenBurns(raw, ctxLabel, warnings = []) {
+  if (!raw || typeof raw !== 'object') return null;
+  const enabled = raw.enabled !== false;
+  const startScale = clampNum(requireFiniteNumber(raw.startScale, `${ctxLabel}.startScale`, 1.0), 0.25, 8.0);
+  const endScale = clampNum(requireFiniteNumber(raw.endScale, `${ctxLabel}.endScale`, 1.04), 0.25, 8.0);
+  const panX = clampNum(requireFiniteNumber(raw.panX, `${ctxLabel}.panX`, 0), -1, 1);
+  const panY = clampNum(requireFiniteNumber(raw.panY, `${ctxLabel}.panY`, 0), -1, 1);
+  const startPanX = clampNum(requireFiniteNumber(raw.startPanX, `${ctxLabel}.startPanX`, 0), -1, 1);
+  const startPanY = clampNum(requireFiniteNumber(raw.startPanY, `${ctxLabel}.startPanY`, 0), -1, 1);
+  let easing = raw.easing || 'linear';
+  if (!VALID_EASINGS.has(easing)) {
+    warnings.push(`${ctxLabel}: unknown kenBurns easing "${easing}", defaulting to "linear".`);
+    easing = 'linear';
+  }
+  return { enabled, startScale, endScale, panX, panY, startPanX, startPanY, easing };
+}
+
+function normalizeLowerThirdGraphic(raw = {}) {
+  const anchor = raw.anchor === 'bottom-center' ? 'bottom-center' : 'bottom-left';
+  return {
+    title: String(raw.title ?? 'CHAPTER TITLE'),
+    subtitle: String(raw.subtitle ?? ''),
+    accentColor: String(raw.accentColor || '#FACC15'),
+    bgColor: String(raw.bgColor || '#0F1420'),
+    bgAlpha: clampNum(Number(raw.bgAlpha ?? 0.92), 0, 1),
+    titleColor: String(raw.titleColor || '#FFFFFF'),
+    subtitleColor: String(raw.subtitleColor || '#CBD5E1'),
+    borderColor: raw.borderColor ?? null,
+    anchor,
+    bottomMarginPx: Math.max(0, Number(raw.bottomMarginPx ?? 112)),
+    marginX: clampNum(Number(raw.marginX ?? 0.05), 0, 0.45),
+    fontFamily: String(raw.fontFamily || 'Segoe UI'),
+    titleSize: Math.max(0, Number(raw.titleSize ?? 0)),
+    subtitleSize: Math.max(0, Number(raw.subtitleSize ?? 0)),
+  };
 }
 
 function defaultCaptionStyle(preset = 'clean-auto') {
@@ -567,14 +740,18 @@ function parseJson3Words(json3Obj, clipStartSec = 0, clipEndSec = Infinity) {
 }
 
 /**
- * Built-in Caption Legibility, Vertical Collision & Safe-Zone Linter (Roadmap 2.5).
+ * Built-in Caption Legibility, Vertical Collision & Safe-Zone Linter (Roadmap 2.5 + 16:9 YouTube Safe Zones).
  */
 function lintProjectCaptions(proj) {
   const warnings = [];
   const captions = [...(proj.captions || [])].sort((a, b) => (a.startSec || 0) - (b.startSec || 0));
   const style = proj.captionStyle || defaultCaptionStyle('clean-auto');
   const capY = style.yPosition ?? 0.78;
-  const isPortrait = (proj.height || 1080) > (proj.width || 1920);
+  const projW = proj.width || 1920;
+  const projH = proj.height || 1080;
+  const isPortrait = projH > projW;
+  const isLandscape = projW > projH;
+  const ytBottomLimit = 1 - 90 / 1080; // 16:9 YouTube bottom scrubber bar (>= 90px @ 1080p)
   const clips = proj.clips || [];
 
   if (isPortrait && captions.length > 0 && (capY > 0.80 || capY < 0.12)) {
@@ -582,6 +759,12 @@ function lintProjectCaptions(proj) {
       code: 'SAFE_ZONE_INTRUSION',
       timeSec: captions[0].startSec || 0,
       message: `Caption yPosition (${Math.round(capY * 100)}%) intrudes into TikTok/Shorts UI zone (keep 12%–80%).`,
+    });
+  } else if (isLandscape && captions.length > 0 && capY > ytBottomLimit) {
+    warnings.push({
+      code: 'SAFE_ZONE_INTRUSION',
+      timeSec: captions[0].startSec || 0,
+      message: `Caption yPosition (${Math.round(capY * 100)}%) intrudes into 16:9 YouTube bottom scrubber bar (keep bottom clearance >= 90px / y <= 91.7%).`,
     });
   }
 
@@ -593,9 +776,40 @@ function lintProjectCaptions(proj) {
       cutTimes.push((c.startSec || 0) + (c.durationSec || 0));
     }
     if (c.kind === 'text' && c.text) {
-      overlays.push({ clipId: c.id, startSec: c.startSec || 0, endSec: (c.startSec || 0) + (c.durationSec || 0), y: c.text.y ?? 0.5, label: c.name || 'Text' });
+      const ty = c.text.y ?? 0.5;
+      overlays.push({ clipId: c.id, startSec: c.startSec || 0, endSec: (c.startSec || 0) + (c.durationSec || 0), y: ty, label: c.name || 'Text' });
+      if (isLandscape && ty > ytBottomLimit) {
+        warnings.push({
+          code: 'SAFE_ZONE_INTRUSION',
+          clipId: c.id,
+          timeSec: c.startSec || 0,
+          message: `Text "${c.name || String(c.text.content || '').slice(0, 18)}" (Y=${Math.round(ty * 100)}%) intrudes into YouTube 90px bottom scrubber bar.`,
+        });
+      }
     } else if (c.kind === 'graphic' && c.graphic?.template === 'pill-badge' && c.graphic.pill) {
-      overlays.push({ clipId: c.id, startSec: c.startSec || 0, endSec: (c.startSec || 0) + (c.durationSec || 0), y: c.graphic.pill.yPosition ?? 0.3833, label: c.name || 'Pill Badge' });
+      const py = c.graphic.pill.yPosition ?? 0.3833;
+      overlays.push({ clipId: c.id, startSec: c.startSec || 0, endSec: (c.startSec || 0) + (c.durationSec || 0), y: py, label: c.name || 'Pill Badge' });
+      if (isLandscape && py > ytBottomLimit - 0.03) {
+        warnings.push({
+          code: 'SAFE_ZONE_INTRUSION',
+          clipId: c.id,
+          timeSec: c.startSec || 0,
+          message: `Pill "${c.name || 'Pill Badge'}" (Y=${Math.round(py * 100)}%) intrudes into YouTube 90px bottom scrubber bar.`,
+        });
+      }
+    } else if (c.kind === 'graphic' && c.graphic?.template === 'lower-third-pill' && c.graphic.lowerThird) {
+      const lt = c.graphic.lowerThird;
+      const bottomPx = lt.bottomMarginPx ?? 112;
+      const centerY = clampNum(1 - (bottomPx + 42) / 1080, 0.05, 0.95);
+      overlays.push({ clipId: c.id, startSec: c.startSec || 0, endSec: (c.startSec || 0) + (c.durationSec || 0), y: centerY, label: c.name || lt.title || 'Lower-Third Pill' });
+      if (isLandscape && bottomPx < 90) {
+        warnings.push({
+          code: 'SAFE_ZONE_INTRUSION',
+          clipId: c.id,
+          timeSec: c.startSec || 0,
+          message: `Lower-third "${lt.title}" bottomMarginPx (${Math.round(bottomPx)}px) is below YouTube's 90px scrubber safe clearance.`,
+        });
+      }
     } else if (c.kind === 'graphic' && c.graphic?.template === 'freeze-callout' && c.graphic.callout) {
       const co = c.graphic.callout;
       const pr = co.panelRect;
@@ -603,9 +817,9 @@ function lintProjectCaptions(proj) {
       const mapX = (nx) => (pr ? pr.x + nx * pr.w : nx);
       if (co.card) {
         overlays.push({ clipId: c.id, startSec: c.startSec || 0, endSec: (c.startSec || 0) + (c.durationSec || 0), y: mapY(co.card.y + co.card.h * 0.5), label: c.name || 'Callout Card' });
+        const bot = mapY(co.card.y + co.card.h);
+        const right = mapX(co.card.x + co.card.w);
         if (isPortrait) {
-          const bot = mapY(co.card.y + co.card.h);
-          const right = mapX(co.card.x + co.card.w);
           if (bot > 0.80 || right > 0.86) {
             warnings.push({
               code: 'SAFE_ZONE_INTRUSION',
@@ -614,6 +828,13 @@ function lintProjectCaptions(proj) {
               message: `Callout card "${c.name}" intrudes into TikTok/Shorts UI zone (bot=${Math.round(bot * 100)}%, right=${Math.round(right * 100)}%).`,
             });
           }
+        } else if (isLandscape && bot > ytBottomLimit) {
+          warnings.push({
+            code: 'SAFE_ZONE_INTRUSION',
+            clipId: c.id,
+            timeSec: c.startSec || 0,
+            message: `Callout card "${c.name}" (bot=${Math.round(bot * 100)}%) intrudes into YouTube 90px bottom scrubber bar.`,
+          });
         }
       }
       if (isPortrait && co.spotlight) {
@@ -1517,19 +1738,22 @@ function normalizeClipObject(raw, mediaList, warnings, timings = null, seqFps = 
   const startSec = Math.max(0, requireFiniteNumber(rawStartSec, `clip "${clipLabel}".startSec`, 0));
   const speed = Math.max(0.25, Math.min(4.0, requireFiniteNumber(raw.speed, `clip "${clipLabel}".speed`, 1)));
   const sourceInSec = Math.max(0, requireFiniteNumber(raw.sourceInSec, `clip "${clipLabel}".sourceInSec`, 0));
-  const sourceDurationSec = resolvedAsset
-    ? Math.max(0.05, resolvedAsset.durationSec)
-    : requireFiniteNumber(raw.sourceDurationSec, `clip "${clipLabel}".sourceDurationSec`, 600);
+  const isImage = kind === 'image' || resolvedAsset?.mediaType === 'image';
+  const sourceDurationSec = isImage
+    ? INFINITE_IMAGE_DURATION_SEC
+    : resolvedAsset
+      ? Math.max(0.05, resolvedAsset.durationSec)
+      : requireFiniteNumber(raw.sourceDurationSec, `clip "${clipLabel}".sourceDurationSec`, 600);
   const durationSec = Math.max(
     1 / Math.max(1, seqFps),
     requireFiniteNumber(
       raw.durationSec,
       `clip "${clipLabel}".durationSec`,
-      resolvedAsset ? resolvedAsset.durationSec : kind === 'effect' ? 0.25 : 3.0
+      isImage ? 5.0 : resolvedAsset ? resolvedAsset.durationSec : kind === 'effect' ? 0.25 : 3.0
     )
   );
 
-  if (resolvedAsset && ['video', 'audio'].includes(kind) && sourceInSec + durationSec * speed > resolvedAsset.durationSec + 0.15) {
+  if (resolvedAsset && !isImage && ['video', 'audio'].includes(kind) && sourceInSec + durationSec * speed > resolvedAsset.durationSec + 0.15) {
     warnings.push(`Clip "${clipLabel}" exceeds source media duration (${(sourceInSec + durationSec * speed).toFixed(2)}s > ${resolvedAsset.durationSec.toFixed(2)}s).`);
   }
 
@@ -1584,12 +1808,21 @@ function normalizeClipObject(raw, mediaList, warnings, timings = null, seqFps = 
       })
     : [];
 
+  const kenBurns = normalizeKenBurns(raw.kenBurns, `clip "${clipLabel}".kenBurns`, warnings);
+  let normalizedGraphic = raw.graphic || null;
+  if (normalizedGraphic && normalizedGraphic.template === 'lower-third-pill') {
+    normalizedGraphic = {
+      template: 'lower-third-pill',
+      lowerThird: normalizeLowerThirdGraphic(normalizedGraphic.lowerThird || normalizedGraphic),
+    };
+  }
+
   return {
     id: raw.id || uid(kind === 'graphic' ? 'gfx' : kind === 'text' ? 'txt' : kind === 'effect' ? 'fx' : 'clip'),
     trackId: raw.trackId || (kind === 'audio' ? 'a1' : kind === 'text' ? 't1' : kind === 'graphic' ? 'v3' : kind === 'effect' ? 'FX1' : 'v1'),
     mediaId,
     kind,
-    name: raw.name || (resolvedAsset ? resolvedAsset.name : kind === 'graphic' ? (raw.graphic?.template || 'Graphic') : kind === 'effect' ? (effect?.type || 'Effect') : 'Clip'),
+    name: raw.name || (resolvedAsset ? resolvedAsset.name : kind === 'graphic' ? (normalizedGraphic?.lowerThird?.title || normalizedGraphic?.template || 'Graphic') : kind === 'effect' ? (effect?.type || 'Effect') : 'Clip'),
     startSec,
     durationSec,
     sourceInSec,
@@ -1603,13 +1836,14 @@ function normalizeClipObject(raw, mediaList, warnings, timings = null, seqFps = 
     transform: tr,
     color,
     keyframes,
+    ...(kenBurns ? { kenBurns } : {}),
     chromaKey: { ...defaultChromaKey(), ...(raw.chromaKey || {}) },
     mask: { ...defaultMask(), ...(raw.mask || {}) },
     audioFx: { ...defaultAudioFx(), ...(raw.audioFx || {}) },
     transitionIn: validateTrans(raw.transitionIn),
     transitionOut: validateTrans(raw.transitionOut),
     text: raw.text ? { ...buildTextPreset('title'), ...raw.text } : null,
-    graphic: raw.graphic || null,
+    graphic: normalizedGraphic,
     effect,
     effects,
   };
@@ -1628,6 +1862,82 @@ function parseEbur128Summary(stderr) {
   const tpMatch = block.match(/Peak:\s*(-?[0-9.]+)\s*dBFS/);
   if (tpMatch) truePeakDbtp = Math.round(parseFloat(tpMatch[1]) * 100) / 100;
   return { integratedLufs, lra, truePeakDbtp };
+}
+
+/**
+ * O(1)-memory streaming parser for FFmpeg `ebur128` (+ optional `silencedetect`) stderr output.
+ * Never truncates on 3+ minute or multi-hour streams so the trailing `Summary:` block is ALWAYS parsed accurately.
+ */
+function createEbur128StreamParser({ parseSilence = false } = {}) {
+  let partial = '';
+  let inSummary = false;
+  let summaryLines = [];
+  const tailLines = [];
+  const silenceGaps = [];
+  let curSilenceStart = null;
+
+  const handleLine = (line) => {
+    tailLines.push(line);
+    if (tailLines.length > 80) tailLines.shift();
+
+    if (/^\s*Summary:/.test(line)) {
+      inSummary = true;
+      summaryLines = [line];
+    } else if (inSummary) {
+      if (summaryLines.length < 40) summaryLines.push(line);
+    }
+
+    if (parseSilence) {
+      const sm = line.match(/silence_start:\s*(-?[0-9.]+)/);
+      if (sm) curSilenceStart = Math.max(0, parseFloat(sm[1]));
+      const em = line.match(/silence_end:\s*([0-9.]+)\s*\|\s*silence_duration:\s*([0-9.]+)/);
+      if (em && curSilenceStart !== null) {
+        silenceGaps.push({
+          startSec: Math.round(curSilenceStart * 1000) / 1000,
+          endSec: Math.round(parseFloat(em[1]) * 1000) / 1000,
+          durationSec: Math.round(parseFloat(em[2]) * 1000) / 1000,
+        });
+        curSilenceStart = null;
+      }
+    }
+  };
+
+  return {
+    push(chunk) {
+      partial += chunk.toString('utf8');
+      const lines = partial.split(/\r?\n/);
+      partial = lines.pop() ?? '';
+      for (const l of lines) handleLine(l);
+    },
+    finish() {
+      if (partial.trim()) handleLine(partial);
+      partial = '';
+      const text = summaryLines.length > 0 ? summaryLines.join('\n') : tailLines.join('\n');
+      return {
+        ...parseEbur128Summary(text),
+        silenceGaps,
+      };
+    },
+  };
+}
+
+function measureEbur128Streaming(ffmpegBin, mediaPath) {
+  return new Promise((resolve) => {
+    const parser = createEbur128StreamParser({ parseSilence: false });
+    const child = trackChild(
+      spawn(
+        ffmpegBin,
+        ['-hide_banner', '-nostdin', '-i', mediaPath, '-vn', '-af', 'ebur128=peak=true', '-f', 'null', '-'],
+        { windowsHide: true, stdio: ['ignore', 'ignore', 'pipe'] }
+      )
+    );
+    child.stderr.on('data', (d) => parser.push(d));
+    child.on('error', () => resolve({ integratedLufs: null, lra: null, truePeakDbtp: null }));
+    child.on('close', () => {
+      const { integratedLufs, lra, truePeakDbtp } = parser.finish();
+      resolve({ integratedLufs, lra, truePeakDbtp });
+    });
+  });
 }
 
 function parseRationalFps(raw) {
@@ -1654,12 +1964,8 @@ async function probeRenderedOutput(bins, outPath) {
     { windowsHide: true, maxBuffer: 8 * 1024 * 1024 }
   );
   const ebuP = bins.ffmpeg
-    ? execFileAsync(
-        bins.ffmpeg,
-        ['-hide_banner', '-nostdin', '-i', outPath, '-vn', '-af', 'ebur128=peak=true', '-f', 'null', '-'],
-        { windowsHide: true, maxBuffer: 8 * 1024 * 1024 }
-      ).catch(() => ({ stderr: '' }))
-    : Promise.resolve({ stderr: '' });
+    ? measureEbur128Streaming(bins.ffmpeg, outPath)
+    : Promise.resolve({ integratedLufs: null, lra: null, truePeakDbtp: null });
 
   const [{ stdout }, ebuRes] = await Promise.all([probeP, ebuP]);
   const parsed = JSON.parse(stdout);
@@ -1667,7 +1973,7 @@ async function probeRenderedOutput(bins, outPath) {
   const vs = streams.find((s) => s.codec_type === 'video' && !(s.disposition && s.disposition.attached_pic === 1)) || null;
   const as = streams.find((s) => s.codec_type === 'audio') || null;
   const fmt = parsed.format || {};
-  const ebu = as ? parseEbur128Summary(ebuRes.stderr || '') : { integratedLufs: null, lra: null, truePeakDbtp: null };
+  const ebu = as ? ebuRes : { integratedLufs: null, lra: null, truePeakDbtp: null };
 
   const durationSec = Math.round((Number(vs?.duration || fmt.duration || 0)) * 10000) / 10000;
   const nbFrames = vs && vs.nb_frames ? Number(vs.nb_frames) : null;
@@ -1916,134 +2222,144 @@ async function runPreflightQc(bins, opts) {
   const whiteClipThreshold = Math.max(1, Math.min(255, Number(opts.whiteClipThreshold ?? 245)));
   const maxWhiteClipPctLimit = opts.maxWhiteClipPct !== undefined ? Number(opts.maxWhiteClipPct) : 15.0;
 
-  // Pass A: ffprobe metadata (~50ms)
-  const probeTask = execFileAsync(
+  // Pass A: ffprobe metadata first (~50ms) so audio skip & aspect-aware luma grid match exact source geometry
+  const probeData = await execFileAsync(
     bins.ffprobe,
     ['-v', 'quiet', '-print_format', 'json', '-show_format', '-show_streams', abs],
     { windowsHide: true, maxBuffer: 8 * 1024 * 1024 }
   ).then(({ stdout }) => JSON.parse(stdout));
 
-  // Pass B: Streaming audio analysis (ebur128 + silencedetect + f32le PCM streaming stats)
-  const audioTask = new Promise((resolve) => {
-    const child = spawn(
-      bins.ffmpeg,
-      [
-        '-hide_banner', '-nostdin', '-i', abs, '-vn',
-        '-af', 'ebur128=peak=true,silencedetect=n=-45dB:d=0.20',
-        '-ac', '2', '-ar', '48000', '-f', 'f32le', 'pipe:1',
-      ],
-      { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] }
-    );
-    let stderr = '';
-    let clippedSamples = 0;
-    let sumL2 = 0;
-    let sumR2 = 0;
-    let sumLR = 0;
-    let sumDiff2 = 0;
-    let totalFrames = 0;
-    const edgeSamples = 240; // 5ms @ 48 kHz
-    let startMaxSample = 0;
-    const eofRing = new Float32Array(edgeSamples);
-    let eofRingPos = 0;
-    let eofRingCount = 0;
-    let leftover = Buffer.alloc(0);
+  const streams = probeData.streams || [];
+  const fmt = probeData.format || {};
+  const vs = streams.find((s) => s.codec_type === 'video' && !(s.disposition && s.disposition.attached_pic === 1)) || null;
+  const as = streams.find((s) => s.codec_type === 'audio') || null;
+  if (!vs) throw new Error(`No video stream found in ${abs}`);
 
-    child.stdout.on('data', (chunk) => {
-      const buf = leftover.length > 0 ? Buffer.concat([leftover, chunk]) : chunk;
-      const frameBytes = 8; // 2 channels * 4 bytes f32le
-      const usable = Math.floor(buf.length / frameBytes) * frameBytes;
-      leftover = usable < buf.length ? Buffer.from(buf.subarray(usable)) : Buffer.alloc(0);
-      for (let off = 0; off < usable; off += 8) {
-        const l = buf.readFloatLE(off);
-        const r = buf.readFloatLE(off + 4);
-        const al = Math.abs(l);
-        const ar = Math.abs(r);
-        if (al >= 0.9999) clippedSamples++;
-        if (ar >= 0.9999) clippedSamples++;
-        sumL2 += l * l;
-        sumR2 += r * r;
-        sumLR += l * r;
-        const diff = l - r;
-        sumDiff2 += diff * diff;
-        const m = al > ar ? al : ar;
-        if (totalFrames < edgeSamples && m > startMaxSample) startMaxSample = m;
-        eofRing[eofRingPos] = m;
-        eofRingPos = (eofRingPos + 1) % edgeSamples;
-        if (eofRingCount < edgeSamples) eofRingCount++;
-        totalFrames++;
-      }
-    });
-    child.stderr.on('data', (d) => {
-      if (stderr.length < 256 * 1024) stderr += d.toString();
-    });
-    child.on('error', () => resolve(null));
-    child.on('close', (code) => {
-      if (code !== 0 && totalFrames === 0) {
-        resolve(null);
-        return;
-      }
-      const ebu = parseEbur128Summary(stderr);
-      const silenceGaps = [];
-      let curStart = null;
-      for (const line of stderr.split(/\r?\n/)) {
-        const sm = line.match(/silence_start:\s*(-?[0-9.]+)/);
-        if (sm) curStart = Math.max(0, parseFloat(sm[1]));
-        const em = line.match(/silence_end:\s*([0-9.]+)\s*\|\s*silence_duration:\s*([0-9.]+)/);
-        if (em && curStart !== null) {
-          silenceGaps.push({
-            startSec: Math.round(curStart * 1000) / 1000,
-            endSec: Math.round(parseFloat(em[1]) * 1000) / 1000,
-            durationSec: Math.round(parseFloat(em[2]) * 1000) / 1000,
+  const srcW = Math.max(16, Number(vs.width || 1920));
+  const srcH = Math.max(16, Number(vs.height || 1080));
+  let sw = 320;
+  let sh = 180;
+  if (srcW === srcH) {
+    sw = 240;
+    sh = 240;
+  } else if (srcH > srcW) {
+    sw = 180;
+    sh = Math.max(16, Math.floor(clampNum(Math.round((180 * srcH) / srcW), 120, 320) / 2) * 2);
+  } else {
+    sw = 320;
+    sh = Math.max(16, Math.floor(clampNum(Math.round((320 * srcH) / srcW), 120, 320) / 2) * 2);
+  }
+
+  // Pass B: Streaming audio analysis (O(1) line-by-line ebur128 + silencedetect + f32le PCM streaming stats)
+  const audioTask = as
+    ? new Promise((resolve) => {
+        const child = trackChild(
+          spawn(
+            bins.ffmpeg,
+            [
+              '-hide_banner', '-nostdin', '-i', abs, '-vn',
+              '-af', 'ebur128=peak=true,silencedetect=n=-45dB:d=0.20',
+              '-ac', '2', '-ar', '48000', '-f', 'f32le', 'pipe:1',
+            ],
+            { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] }
+          )
+        );
+        const ebuParser = createEbur128StreamParser({ parseSilence: true });
+        let clippedSamples = 0;
+        let sumL2 = 0;
+        let sumR2 = 0;
+        let sumLR = 0;
+        let sumDiff2 = 0;
+        let totalFrames = 0;
+        const edgeSamples = 240; // 5ms @ 48 kHz
+        let startMaxSample = 0;
+        const eofRing = new Float32Array(edgeSamples);
+        let eofRingPos = 0;
+        let eofRingCount = 0;
+        let leftover = Buffer.alloc(0);
+
+        child.stdout.on('data', (chunk) => {
+          const buf = leftover.length > 0 ? Buffer.concat([leftover, chunk]) : chunk;
+          const frameBytes = 8; // 2 channels * 4 bytes f32le
+          const usable = Math.floor(buf.length / frameBytes) * frameBytes;
+          leftover = usable < buf.length ? Buffer.from(buf.subarray(usable)) : Buffer.alloc(0);
+          for (let off = 0; off < usable; off += 8) {
+            const l = buf.readFloatLE(off);
+            const r = buf.readFloatLE(off + 4);
+            const al = Math.abs(l);
+            const ar = Math.abs(r);
+            if (al >= 0.9999) clippedSamples++;
+            if (ar >= 0.9999) clippedSamples++;
+            sumL2 += l * l;
+            sumR2 += r * r;
+            sumLR += l * r;
+            const diff = l - r;
+            sumDiff2 += diff * diff;
+            const m = al > ar ? al : ar;
+            if (totalFrames < edgeSamples && m > startMaxSample) startMaxSample = m;
+            eofRing[eofRingPos] = m;
+            eofRingPos = (eofRingPos + 1) % edgeSamples;
+            if (eofRingCount < edgeSamples) eofRingCount++;
+            totalFrames++;
+          }
+        });
+        child.stderr.on('data', (d) => ebuParser.push(d));
+        child.on('error', () => resolve(null));
+        child.on('close', (code) => {
+          if (code !== 0 && totalFrames === 0) {
+            resolve(null);
+            return;
+          }
+          const ebu = ebuParser.finish();
+          let eofMaxSample = 0;
+          for (let i = 0; i < eofRingCount; i++) {
+            if (eofRing[i] > eofMaxSample) eofMaxSample = eofRing[i];
+          }
+          const lrBalanceDb =
+            sumL2 > 1e-12 && sumR2 > 1e-12
+              ? Math.round(10 * Math.log10(sumL2 / sumR2) * 100) / 100
+              : 0;
+          const diffRms = totalFrames > 0 ? Math.sqrt(sumDiff2 / totalFrames) : 0;
+          const lrDiffRmsDb =
+            diffRms > 1e-6
+              ? Math.round(20 * Math.log10(diffRms) * 100) / 100
+              : -120;
+          const stereoDiffDb = lrBalanceDb;
+          const stereoCorr =
+            sumL2 > 1e-12 && sumR2 > 1e-12
+              ? Math.round((sumLR / Math.sqrt(sumL2 * sumR2)) * 10000) / 10000
+              : 1;
+
+          resolve({
+            integratedLufs: ebu.integratedLufs,
+            lra: ebu.lra,
+            truePeakDbtp: ebu.truePeakDbtp,
+            clippedSamples,
+            lrBalanceDb,
+            lrDiffRmsDb,
+            stereoDiffDb,
+            stereoCorr,
+            silenceGaps: ebu.silenceGaps,
+            startMaxSample: Math.round(startMaxSample * 100000) / 100000,
+            eofMaxSample: Math.round(eofMaxSample * 100000) / 100000,
           });
-          curStart = null;
-        }
-      }
-      let eofMaxSample = 0;
-      for (let i = 0; i < eofRingCount; i++) {
-        if (eofRing[i] > eofMaxSample) eofMaxSample = eofRing[i];
-      }
-      const lrBalanceDb =
-        sumL2 > 1e-12 && sumR2 > 1e-12
-          ? Math.round(10 * Math.log10(sumL2 / sumR2) * 100) / 100
-          : 0;
-      const diffRms = totalFrames > 0 ? Math.sqrt(sumDiff2 / totalFrames) : 0;
-      const lrDiffRmsDb =
-        diffRms > 1e-6
-          ? Math.round(20 * Math.log10(diffRms) * 100) / 100
-          : -120;
-      const stereoDiffDb = lrBalanceDb;
-      const stereoCorr =
-        sumL2 > 1e-12 && sumR2 > 1e-12
-          ? Math.round((sumLR / Math.sqrt(sumL2 * sumR2)) * 10000) / 10000
-          : 1;
+        });
+      })
+    : Promise.resolve(null);
 
-      resolve({
-        ...ebu,
-        clippedSamples,
-        lrBalanceDb,
-        lrDiffRmsDb,
-        stereoDiffDb,
-        stereoCorr,
-        silenceGaps,
-        startMaxSample: Math.round(startMaxSample * 100000) / 100000,
-        eofMaxSample: Math.round(eofMaxSample * 100000) / 100000,
-      });
-    });
-  });
-
-  // Pass C: Streaming 180x320 gray luma decode (~115 KB RAM!) for white clip, blackout tail, hook MAD, cut sync
-  const sw = 180;
-  const sh = 320;
+  // Pass C: Aspect-aware streaming gray luma decode (~115 KB RAM!) for white clip, blackout tail, hook MAD, cut sync
   const frameSize = sw * sh;
   const videoTask = new Promise((resolve, reject) => {
-    const child = spawn(
-      bins.ffmpeg,
-      [
-        '-hide_banner', '-loglevel', 'error', '-nostdin', '-i', abs, '-an',
-        '-vf', `scale=${sw}:${sh}:flags=fast_bilinear,format=gray`,
-        '-f', 'rawvideo', 'pipe:1',
-      ],
-      { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] }
+    const child = trackChild(
+      spawn(
+        bins.ffmpeg,
+        [
+          '-hide_banner', '-loglevel', 'error', '-nostdin', '-i', abs, '-an',
+          '-vf', `scale=${sw}:${sh}:flags=fast_bilinear,format=gray`,
+          '-f', 'rawvideo', 'pipe:1',
+        ],
+        { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] }
+      )
     );
     let errText = '';
     const curFrame = Buffer.allocUnsafe(frameSize);
@@ -2113,12 +2429,7 @@ async function runPreflightQc(bins, opts) {
     });
   });
 
-  const [probeData, audioStats, vidStats] = await Promise.all([probeTask, audioTask, videoTask]);
-  const streams = probeData.streams || [];
-  const fmt = probeData.format || {};
-  const vs = streams.find((s) => s.codec_type === 'video' && !(s.disposition && s.disposition.attached_pic === 1)) || null;
-  const as = streams.find((s) => s.codec_type === 'audio') || null;
-  if (!vs) throw new Error(`No video stream found in ${abs}`);
+  const [audioStats, vidStats] = await Promise.all([audioTask, videoTask]);
 
   const fps = parseRationalFps(vs.r_frame_rate || vs.avg_frame_rate) || 30;
   const nbFrames = vidStats.decodedFrames || (vs.nb_frames ? Number(vs.nb_frames) : 0);
@@ -2384,6 +2695,12 @@ async function generateContactSheet(bins, opts) {
   const capY = Math.round((1210 / 1920) * tileHeight);
   const sqTop = Math.round((420 / 1920) * tileHeight);
   const sqBot = Math.round((1500 / 1920) * tileHeight);
+  const ytScrubH = Math.max(2, Math.round((90 / 1080) * tileHeight));
+  const ytScrubY = Math.max(0, tileHeight - ytScrubH);
+  const actX = Math.round(tileWidth * 0.05);
+  const actY = Math.round(tileHeight * 0.05);
+  const titleX = Math.round(tileWidth * 0.10);
+  const titleY = Math.round(tileHeight * 0.10);
 
   for (let i = 0; i < samples.length; i++) {
     const s = samples[i];
@@ -2397,6 +2714,12 @@ async function generateContactSheet(bins, opts) {
       chain.push(`drawbox=x=0:y=${capY}:w=${tileWidth}:h=2:color=0x22D3EE@0.85:t=fill`);
       chain.push(`drawbox=x=0:y=${sqTop}:w=${tileWidth}:h=2:color=0x4ADE80@0.75:t=fill`);
       chain.push(`drawbox=x=0:y=${sqBot}:w=${tileWidth}:h=2:color=0x4ADE80@0.75:t=fill`);
+    } else if (drawSafeZones && !isPortrait) {
+      // 16:9 YouTube bottom 90px scrubber danger zone + 5% action-safe + 10% title-safe
+      chain.push(`drawbox=x=0:y=${ytScrubY}:w=${tileWidth}:h=${ytScrubH}:color=0xEF4444@0.28:t=fill`);
+      chain.push(`drawbox=x=0:y=${ytScrubY}:w=${tileWidth}:h=2:color=0xEF4444@0.92:t=fill`);
+      chain.push(`drawbox=x=${actX}:y=${actY}:w=${tileWidth - 2 * actX}:h=${tileHeight - 2 * actY}:color=0x22D3EE@0.72:t=2`);
+      chain.push(`drawbox=x=${titleX}:y=${titleY}:w=${tileWidth - 2 * titleX}:h=${tileHeight - 2 * titleY}:color=0xF59E0B@0.72:t=2`);
     }
     if (drawLabels) {
       const label = `f=${s.frame} | ${s.timeSec.toFixed(2)}s | lum=%{metadata\\:lavfi.signalstats.YAVG}`;
@@ -2440,10 +2763,616 @@ async function generateContactSheet(bins, opts) {
     tileHeight,
     drawLabels,
     drawSafeZones,
+    safeZoneMode: drawSafeZones ? (isPortrait ? '9:16-shorts-tiktok' : '16:9-youtube-90px') : 'none',
     bytes,
     elapsedMs: Date.now() - t0,
     samples: samples.map((s) => ({ frame: s.frame, timeSec: Math.round(s.timeSec * 1000) / 1000 })),
   };
+}
+
+/**
+ * Isolated 3-pass Dialogue Cleanup Preset (`vektor_clean_dialogue`):
+ * Pass 1: Decode to 48 kHz f32le WAV (+ optional isolated `adeclick`).
+ * Pass 2: ISOLATED `arnndn` neural denoiser ONLY (prevents Windows FFmpeg exit 3221225477 segfault
+ *         when chaining `arnndn` with other audio filters!), consonant-safe default mix=0.68.
+ * Pass 3: Highpass + Room De-Box (-3 dB @ 380 Hz) + Vocal Presence (+3 dB @ 3.6 kHz) + Limiter
+ *         (+ optional 2-pass EBU R128 loudnorm) + atomic write / optional video stream-copy remux.
+ */
+async function runCleanDialogue(bins, opts) {
+  const t0 = Date.now();
+  if (!bins.ffmpeg || !bins.ffprobe) throw new Error('ffmpeg.exe / ffprobe.exe not found');
+  const absIn = resolveProjectPath(opts.inputPath);
+  if (!fs.existsSync(absIn)) throw new Error(`Input media not found: ${absIn}`);
+
+  const probed = await probeMediaFile(absIn);
+  if (!probed.hasAudio) throw new Error(`Input file has no audio stream: ${absIn}`);
+
+  const parsedIn = path.parse(absIn);
+  const remuxVideo = Boolean(opts.remuxVideo) && probed.hasVideo;
+  const defaultOut = path.join(
+    parsedIn.dir,
+    `${parsedIn.name}_clean${remuxVideo ? parsedIn.ext || '.mp4' : '.wav'}`
+  );
+  const absOut = opts.outputPath ? resolveProjectPath(opts.outputPath) : defaultOut;
+  await fsp.mkdir(path.dirname(absOut), { recursive: true });
+
+  const denoise = opts.denoise !== false;
+  const mix = clampNum(requireFiniteNumber(opts.mix, 'mix', 0.68), 0, 1);
+  const highpassHz = Math.max(0, Math.min(300, requireFiniteNumber(opts.highpassHz, 'highpassHz', 80)));
+  const deClick = opts.deClick !== false;
+  const roomDeboxDb =
+    opts.roomDebox === false
+      ? 0
+      : typeof opts.roomDebox === 'number'
+        ? clampNum(opts.roomDebox, -12, 0)
+        : -3.0;
+  const presenceDb =
+    opts.presence === false
+      ? 0
+      : typeof opts.presence === 'number'
+        ? clampNum(opts.presence, -6, 12)
+        : 3.0;
+  const normalize = Boolean(opts.normalize);
+  const targetLufs = clampNum(requireFiniteNumber(opts.targetLufs, 'targetLufs', -16.0), -30, -8);
+  const targetTp = clampNum(requireFiniteNumber(opts.targetTruePeakDbtp, 'targetTruePeakDbtp', -1.5), -6, -0.5);
+  const channels = probed.audioChannels === 1 ? 1 : 2;
+
+  const before = await measureEbur128Streaming(bins.ffmpeg, absIn);
+  const tmpDir = path.join(os.tmpdir(), `vektor_clean_${Date.now()}_${process.pid}`);
+  await fsp.mkdir(tmpDir, { recursive: true });
+
+  const stages = [];
+  const warnings = [];
+  let denoiseEngine = 'disabled';
+  let modelUsed = null;
+
+  const runFfmpegStep = async (args, label) => {
+    await new Promise((resolve, reject) => {
+      const child = trackChild(spawn(bins.ffmpeg, args, { windowsHide: true, stdio: ['ignore', 'ignore', 'pipe'] }));
+      let errTail = '';
+      child.stderr.on('data', (d) => {
+        errTail += d.toString();
+        if (errTail.length > 4096) errTail = errTail.slice(-4096);
+      });
+      child.on('error', reject);
+      child.on('close', (code) => {
+        if (code === 0) resolve();
+        else reject(new Error(`${label} failed (exit ${code}): ${errTail.trim()}`));
+      });
+    });
+  };
+
+  try {
+    // Pass 1: Decode to 48 kHz float WAV (with optional adeclick)
+    const stage1 = path.join(tmpDir, 'stage1.wav');
+    const p1Args = ['-y', '-hide_banner', '-loglevel', 'error', '-nostdin', '-i', absIn, '-vn'];
+    if (deClick) {
+      p1Args.push('-af', 'adeclick');
+      stages.push('adeclick');
+    }
+    p1Args.push('-ac', String(channels), '-ar', '48000', '-c:a', 'pcm_f32le', stage1);
+    await runFfmpegStep(p1Args, 'Pass 1 (decode/adeclick)');
+
+    // Pass 2: ISOLATED arnndn neural denoise ONLY
+    let curWav = stage1;
+    if (denoise) {
+      const stage2 = path.join(tmpDir, 'stage2_denoise.wav');
+      const modelInfo = await ensureRnnoiseModel(opts.model || 'bd');
+      if (modelInfo.modelPath) {
+        const escapedModel = escapeFfmpegFilterPath(modelInfo.modelPath);
+        await runFfmpegStep(
+          [
+            '-y', '-hide_banner', '-loglevel', 'error', '-nostdin',
+            '-i', stage1,
+            '-af', `arnndn=m='${escapedModel}':mix=${mix.toFixed(3)}`,
+            '-ac', String(channels), '-ar', '48000', '-c:a', 'pcm_f32le', stage2,
+          ],
+          'Pass 2 (isolated arnndn)'
+        );
+        curWav = stage2;
+        denoiseEngine = 'arnndn-isolated';
+        modelUsed = { id: modelInfo.modelId, path: modelInfo.modelPath, source: modelInfo.source, mix };
+        stages.push(`arnndn(${modelInfo.modelId},mix=${mix.toFixed(2)})`);
+      } else {
+        warnings.push(`RNNoise model "${opts.model || 'bd'}" unavailable offline; fell back to afftdn.`);
+        await runFfmpegStep(
+          [
+            '-y', '-hide_banner', '-loglevel', 'error', '-nostdin',
+            '-i', stage1,
+            '-af', `afftdn=nf=${Math.round(-20 - mix * 18)}:tn=1`,
+            '-ac', String(channels), '-ar', '48000', '-c:a', 'pcm_f32le', stage2,
+          ],
+          'Pass 2 (afftdn fallback)'
+        );
+        curWav = stage2;
+        denoiseEngine = 'afftdn-fallback';
+        stages.push('afftdn-fallback');
+      }
+    }
+
+    // Pass 3: Tone shaping (highpass + room de-box @ 380 Hz + presence @ 3.6 kHz + limiter)
+    const eqChain = [];
+    if (highpassHz > 10) {
+      eqChain.push(`highpass=f=${Math.round(highpassHz)}`);
+      stages.push(`highpass(${Math.round(highpassHz)}Hz)`);
+    }
+    if (Math.abs(roomDeboxDb) > 0.05) {
+      eqChain.push(`equalizer=f=380:t=q:w=1.4:g=${roomDeboxDb.toFixed(2)}`);
+      stages.push(`roomDebox(${roomDeboxDb.toFixed(1)}dB@380Hz)`);
+    }
+    if (Math.abs(presenceDb) > 0.05) {
+      eqChain.push(`equalizer=f=3600:t=q:w=1.1:g=${presenceDb.toFixed(2)}`);
+      stages.push(`presence(${presenceDb > 0 ? '+' : ''}${presenceDb.toFixed(1)}dB@3600Hz)`);
+    }
+    eqChain.push('alimiter=limit=0.95:attack=5:release=50');
+    stages.push('alimiter');
+
+    const stage3 = path.join(tmpDir, 'stage3_eq.wav');
+    await runFfmpegStep(
+      [
+        '-y', '-hide_banner', '-loglevel', 'error', '-nostdin',
+        '-i', curWav,
+        '-af', eqChain.join(','),
+        '-ac', String(channels), '-ar', '48000', '-c:a', 'pcm_f32le', stage3,
+      ],
+      'Pass 3 (EQ/tone shaping)'
+    );
+    curWav = stage3;
+
+    // Optional Pass 4: 2-pass EBU R128 loudnorm
+    if (normalize) {
+      const stage4 = path.join(tmpDir, 'stage4_norm.wav');
+      const { stderr: mErr } = await execFileAsync(
+        bins.ffmpeg,
+        [
+          '-hide_banner', '-nostdin', '-i', curWav,
+          '-af', `loudnorm=I=${targetLufs}:TP=${targetTp}:LRA=7:print_format=json`,
+          '-f', 'null', '-',
+        ],
+        { windowsHide: true, maxBuffer: 4 * 1024 * 1024 }
+      );
+      const jsonStart = mErr.lastIndexOf('{');
+      const jsonEnd = mErr.lastIndexOf('}');
+      let lnFilter = `loudnorm=I=${targetLufs}:TP=${targetTp}:LRA=7`;
+      if (jsonStart >= 0 && jsonEnd > jsonStart) {
+        try {
+          const m = JSON.parse(mErr.slice(jsonStart, jsonEnd + 1));
+          if (m.input_i && m.input_i !== '-inf') {
+            lnFilter = `loudnorm=I=${targetLufs}:TP=${targetTp}:LRA=7:measured_I=${m.input_i}:measured_LRA=${m.input_lra}:measured_TP=${m.input_tp}:measured_thresh=${m.input_thresh}:offset=${m.target_offset}:linear=true`;
+          }
+        } catch { /* use 1-pass fallback */ }
+      }
+      await runFfmpegStep(
+        [
+          '-y', '-hide_banner', '-loglevel', 'error', '-nostdin',
+          '-i', curWav, '-af', lnFilter,
+          '-ac', String(channels), '-ar', '48000', '-c:a', 'pcm_f32le', stage4,
+        ],
+        'Pass 4 (loudnorm)'
+      );
+      curWav = stage4;
+      stages.push(`loudnorm(${targetLufs}LUFS)`);
+    }
+
+    // Final encode / atomic replace
+    const outExt = path.extname(absOut).toLowerCase() || '.wav';
+    const tmpOut = path.join(path.dirname(absOut), `${path.basename(absOut, outExt)}.vektor_tmp_${process.pid}${outExt}`);
+    if (remuxVideo && ['.mp4', '.mkv', '.mov'].includes(outExt)) {
+      await runFfmpegStep(
+        [
+          '-y', '-hide_banner', '-loglevel', 'error', '-nostdin',
+          '-i', absIn, '-i', curWav,
+          '-map', '0:v:0', '-map', '1:a:0',
+          '-c:v', 'copy', '-c:a', 'aac', '-b:a', '256k', '-ar', '48000',
+          ...(outExt === '.mp4' ? ['-movflags', '+faststart'] : []),
+          tmpOut,
+        ],
+        'Final remux'
+      );
+      stages.push('remux-video-copy');
+    } else {
+      const encArgs = ['-y', '-hide_banner', '-loglevel', 'error', '-nostdin', '-i', curWav];
+      if (outExt === '.flac') encArgs.push('-c:a', 'flac');
+      else if (outExt === '.m4a' || outExt === '.aac' || outExt === '.mp4') encArgs.push('-c:a', 'aac', '-b:a', '256k', '-ar', '48000');
+      else if (outExt === '.mp3') encArgs.push('-c:a', 'libmp3lame', '-b:a', '256k', '-ar', '48000');
+      else encArgs.push('-c:a', 'pcm_s24le', '-ar', '48000');
+      encArgs.push(tmpOut);
+      await runFfmpegStep(encArgs, 'Final audio encode');
+    }
+
+    try {
+      await fsp.rename(tmpOut, absOut);
+    } catch {
+      await fsp.rm(absOut, { force: true }).catch(() => {});
+      await fsp.rename(tmpOut, absOut);
+    }
+  } finally {
+    await fsp.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+  }
+
+  const after = await measureEbur128Streaming(bins.ffmpeg, absOut);
+  const bytes = fs.existsSync(absOut) ? fs.statSync(absOut).size : 0;
+
+  let projectUpdated = null;
+  if (opts.projectPath && opts.clipId) {
+    const { abs: absProj, proj } = await readProject(opts.projectPath);
+    const clip = (proj.clips || []).find((c) => c.id === opts.clipId);
+    if (!clip) {
+      warnings.push(`Clip "${opts.clipId}" not found in ${absProj}; cleaned file saved to ${absOut}.`);
+    } else if (clip.kind === 'video' && !remuxVideo) {
+      warnings.push(`Clip "${opts.clipId}" is a video clip and remuxVideo=false; cleaned audio saved to ${absOut} without replacing video clip.`);
+    } else {
+      proj.media = proj.media || [];
+      let asset = proj.media.find((m) => m.path.toLowerCase() === absOut.toLowerCase());
+      if (!asset) {
+        asset = await probeMediaFile(absOut);
+        proj.media.push(asset);
+      }
+      clip.mediaId = asset.id;
+      await writeProjectAtomic(absProj, proj);
+      const reloadRes = opts.reloadInApp !== false ? await openProjectInApp(absProj, false) : null;
+      projectUpdated = { projectPath: absProj, clipId: clip.id, mediaId: asset.id, reloadRes };
+    }
+  }
+
+  return {
+    inputPath: absIn,
+    outputPath: absOut,
+    bytes,
+    denoiseEngine,
+    modelUsed,
+    stages,
+    before,
+    after,
+    warnings,
+    ...(projectUpdated ? { projectUpdated } : {}),
+    elapsedMs: Date.now() - t0,
+  };
+}
+
+async function persistRenderJob(job) {
+  try {
+    await fsp.mkdir(RENDER_JOBS_DIR, { recursive: true });
+    const summary = {
+      jobId: job.jobId,
+      state: job.state,
+      progressPct: job.progressPct,
+      fps: job.fps,
+      speed: job.speed,
+      etaSec: job.etaSec,
+      stage: job.stage,
+      projectPath: job.projectPath,
+      outputPath: job.outputPath,
+      tempPath: job.tempPath,
+      pid: job.pid,
+      startedAt: job.startedAt,
+      finishedAt: job.finishedAt,
+      result: job.result,
+      error: job.error,
+    };
+    await fsp.writeFile(path.join(RENDER_JOBS_DIR, `${job.jobId}.json`), JSON.stringify(summary, null, 2), 'utf8');
+  } catch { /* non-fatal */ }
+}
+
+function summarizeRenderJob(job) {
+  const elapsedSec = Math.round(((job.finishedAt || Date.now()) - job.startedAt) / 100) / 10;
+  return {
+    jobId: job.jobId,
+    state: job.state,
+    progressPct: job.progressPct,
+    fps: job.fps,
+    speed: job.speed,
+    etaSec: job.etaSec,
+    stage: job.stage,
+    projectPath: job.projectPath,
+    outputPath: job.outputPath,
+    tempPath: job.tempPath,
+    pid: job.pid,
+    elapsedSec,
+    result: job.result,
+    error: job.error,
+  };
+}
+
+async function transcodeAuditCopy(bins, masterPath, auditPath, codec) {
+  await fsp.mkdir(path.dirname(auditPath), { recursive: true });
+  const masterProbe = await probeMediaFile(masterPath);
+  const { width: aw, height: ah } = computeAuditDims(masterProbe.width, masterProbe.height);
+  const scaleExpr = `scale=${aw}:${ah}:flags=fast_bilinear,setsar=1,fps=30,setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709,format=nv12`;
+  const auditArgs = [
+    '-y', '-hide_banner', '-loglevel', 'error', '-nostdin',
+    '-hwaccel', 'd3d11va', '-i', masterPath,
+    '-vf', scaleExpr,
+    '-c:v', codec === 'libx264' ? 'libx264' : 'h264_amf',
+  ];
+  if (codec === 'libx264') {
+    auditArgs.push('-preset', 'veryfast', '-crf', '26', '-pix_fmt', 'yuv420p', '-profile:v', 'high', '-level', '4.0');
+  } else {
+    auditArgs.push('-usage', 'ultralowlatency', '-quality', 'speed', '-profile:v', 'high', '-level', '4.0', '-rc', 'cqp', '-qp_i', '25', '-qp_p', '27');
+  }
+  auditArgs.push(
+    '-colorspace', 'bt709', '-color_primaries', 'bt709', '-color_trc', 'bt709', '-color_range', 'tv',
+    '-bsf:v', 'h264_metadata=colour_primaries=1:transfer_characteristics=1:matrix_coefficients=1:video_full_range_flag=0',
+    '-c:a', 'copy', '-movflags', '+faststart', auditPath
+  );
+  try {
+    await execFileAsync(bins.ffmpeg, auditArgs, { windowsHide: true, timeout: 180_000 });
+  } catch {
+    await execFileAsync(
+      bins.ffmpeg,
+      [
+        '-y', '-hide_banner', '-loglevel', 'error', '-nostdin',
+        '-i', masterPath,
+        '-vf', scaleExpr.replace(',format=nv12', ',format=yuv420p'),
+        '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '26', '-pix_fmt', 'yuv420p',
+        '-profile:v', 'high', '-level', '4.0',
+        '-colorspace', 'bt709', '-color_primaries', 'bt709', '-color_trc', 'bt709', '-color_range', 'tv',
+        '-bsf:v', 'h264_metadata=colour_primaries=1:transfer_characteristics=1:matrix_coefficients=1:video_full_range_flag=0',
+        '-c:a', 'copy', '-movflags', '+faststart', auditPath,
+      ],
+      { windowsHide: true, timeout: 180_000 }
+    );
+  }
+  const auditSizeMb = fs.existsSync(auditPath)
+    ? Math.round((fs.statSync(auditPath).size / (1024 * 1024)) * 100) / 100
+    : null;
+  return { auditPath, auditSizeMb, auditResolution: `${aw}x${ah}` };
+}
+
+async function cleanupJobTempArtifacts(tempPath) {
+  if (!tempPath) return;
+  await fsp.rm(tempPath, { force: true }).catch(() => {});
+  try {
+    const dir = path.dirname(tempPath);
+    const stem = path.basename(tempPath, path.extname(tempPath));
+    const entries = await fsp.readdir(dir);
+    for (const f of entries) {
+      if (f.startsWith(`${stem}.vektor_tmp_`)) {
+        await fsp.rm(path.join(dir, f), { force: true }).catch(() => {});
+      }
+    }
+  } catch { /* ignore */ }
+}
+
+function startRenderJob(bins, spec) {
+  const jobId = uid('render');
+  const outExt = path.extname(spec.outPath) || '.mp4';
+  const outStem = path.basename(spec.outPath, outExt);
+  const tempPath = path.join(path.dirname(spec.outPath), `${outStem}.${jobId}_tmp${outExt}`);
+
+  const cliArgs = [
+    spec.absProj,
+    tempPath,
+    spec.codec,
+    String(spec.qp),
+    spec.mode,
+    '--audio-mode',
+    spec.audioMode,
+  ];
+  if (spec.loopSafeFadeMs > 0) cliArgs.push('--loop-safe-fade-ms', String(spec.loopSafeFadeMs));
+  if (spec.audioBitrateKbps !== undefined) cliArgs.push('--audio-bitrate', String(spec.audioBitrateKbps));
+  if (spec.profile === 'audit') cliArgs.push('--audit');
+  if (spec.drawSafeZones) cliArgs.push('--safe-zones');
+
+  const child = trackChild(
+    spawn(bins.renderCli, cliArgs, {
+      cwd: WORKSPACE,
+      windowsHide: true,
+      stdio: ['ignore', 'pipe', 'pipe'],
+      env: { ...process.env, VEKTOR_CLI_PROGRESS: '1' },
+    })
+  );
+
+  const job = {
+    jobId,
+    state: 'running',
+    progressPct: 0,
+    fps: 0,
+    speed: '0.00x',
+    etaSec: null,
+    stage: 'initializing',
+    projectPath: spec.absProj,
+    outputPath: spec.outPath,
+    tempPath,
+    pid: child.pid || null,
+    child,
+    startedAt: Date.now(),
+    finishedAt: null,
+    result: null,
+    error: null,
+    cancelled: false,
+    promise: null,
+  };
+  RENDER_JOBS.set(jobId, job);
+  void persistRenderJob(job);
+
+  let stdoutLines = [];
+  let stdoutPartial = '';
+  let stderrText = '';
+  let lastPersistMs = 0;
+
+  child.stdout.on('data', (chunk) => {
+    stdoutPartial += chunk.toString('utf8');
+    const lines = stdoutPartial.split(/\r?\n/);
+    stdoutPartial = lines.pop() ?? '';
+    for (const line of lines) {
+      if (line.startsWith('VEKTOR_PROGRESS ')) {
+        try {
+          const ev = JSON.parse(line.slice('VEKTOR_PROGRESS '.length));
+          if (typeof ev.progressPct === 'number') job.progressPct = Math.min(99.5, ev.progressPct);
+          if (typeof ev.fps === 'number') job.fps = ev.fps;
+          if (ev.speed) job.speed = String(ev.speed);
+          if (ev.etaSec !== undefined) job.etaSec = ev.etaSec;
+          if (ev.status) job.stage = String(ev.status);
+          const now = Date.now();
+          if (now - lastPersistMs > 1000) {
+            lastPersistMs = now;
+            void persistRenderJob(job);
+          }
+        } catch { /* ignore malformed line */ }
+      } else if (line.trim()) {
+        stdoutLines.push(line);
+        if (stdoutLines.length > 200) stdoutLines.shift();
+      }
+    }
+  });
+
+  child.stderr.on('data', (chunk) => {
+    stderrText += chunk.toString('utf8');
+    if (stderrText.length > 16 * 1024) stderrText = stderrText.slice(-16 * 1024);
+  });
+
+  let timeoutTimer = null;
+  if (spec.timeoutMs && spec.timeoutMs > 0) {
+    timeoutTimer = setTimeout(async () => {
+      if (job.state === 'running') {
+        job.error = `Render timed out after ${Math.round(spec.timeoutMs / 1000)}s`;
+        job.state = 'error';
+        job.finishedAt = Date.now();
+        await killProcessTree(child.pid);
+        await cleanupJobTempArtifacts(tempPath);
+        await persistRenderJob(job);
+      }
+    }, spec.timeoutMs);
+    if (typeof timeoutTimer.unref === 'function') timeoutTimer.unref();
+  }
+
+  job.promise = new Promise((resolve, reject) => {
+    child.on('error', async (err) => {
+      if (timeoutTimer) clearTimeout(timeoutTimer);
+      job.state = job.cancelled ? 'cancelled' : 'error';
+      job.error = err.message || String(err);
+      job.finishedAt = Date.now();
+      await cleanupJobTempArtifacts(tempPath);
+      await persistRenderJob(job);
+      reject(err);
+    });
+
+    child.on('close', async (code) => {
+      if (timeoutTimer) clearTimeout(timeoutTimer);
+      if (stdoutPartial.trim() && !stdoutPartial.startsWith('VEKTOR_PROGRESS ')) {
+        stdoutLines.push(stdoutPartial.trim());
+      }
+
+      if (job.cancelled) {
+        job.state = 'cancelled';
+        job.finishedAt = Date.now();
+        await cleanupJobTempArtifacts(tempPath);
+        await persistRenderJob(job);
+        resolve(summarizeRenderJob(job));
+        return;
+      }
+
+      if (job.state === 'error' && job.error) {
+        await cleanupJobTempArtifacts(tempPath);
+        reject(new Error(job.error));
+        return;
+      }
+
+      if (code !== 0) {
+        const errMsg = `Render failed (exit ${code}): ${stderrText.trim() || stdoutLines.slice(-8).join('\n')}`;
+        job.state = 'error';
+        job.error = errMsg;
+        job.finishedAt = Date.now();
+        await cleanupJobTempArtifacts(tempPath);
+        await persistRenderJob(job);
+        reject(new Error(errMsg));
+        return;
+      }
+
+      try {
+        // Atomic verification BEFORE replacing final outputPath!
+        job.stage = 'verifying';
+        const verified = await probeRenderedOutput(bins, tempPath);
+        if (!verified || !verified.bytes || verified.bytes < 1024) {
+          throw new Error(`Rendered temp file missing or empty: ${tempPath}`);
+        }
+        try {
+          await fsp.rename(tempPath, spec.outPath);
+        } catch {
+          await fsp.rm(spec.outPath, { force: true }).catch(() => {});
+          await fsp.rename(tempPath, spec.outPath);
+        }
+
+        const postMux = verified;
+        const masterSizeMb = Math.round((postMux.bytes / (1024 * 1024)) * 100) / 100;
+        const telemetrySync =
+          spec.syncQaReportPath || spec.syncPostingKitPath
+            ? await syncTelemetryArtifacts(spec.outPath, postMux, {
+                syncQaReportPath: spec.syncQaReportPath,
+                syncPostingKitPath: spec.syncPostingKitPath,
+              })
+            : null;
+
+        let auditPath = null;
+        let auditSizeMb = null;
+        let auditResolution = null;
+        if (spec.alsoExportAuditPath && bins.ffmpeg && fs.existsSync(spec.outPath)) {
+          job.stage = 'audit-copy';
+          const auditOut = await transcodeAuditCopy(
+            bins,
+            spec.outPath,
+            resolveProjectPath(spec.alsoExportAuditPath),
+            spec.codec
+          );
+          auditPath = auditOut.auditPath;
+          auditSizeMb = auditOut.auditSizeMb;
+          auditResolution = auditOut.auditResolution;
+        }
+
+        const finalResult = {
+          jobId,
+          projectPath: spec.absProj,
+          outputPath: spec.outPath,
+          profile: spec.profile,
+          drawSafeZones: spec.drawSafeZones,
+          codec: spec.codec,
+          qualityQp: Number(spec.qp),
+          mode: spec.mode,
+          audioMode: spec.audioMode,
+          loopSafeFadeMs: spec.loopSafeFadeMs,
+          bytes: postMux.bytes ?? null,
+          durationSec: postMux.durationSec ?? null,
+          nbFrames: postMux.nbFrames ?? null,
+          colorSpace: postMux.colorSpace ?? null,
+          colorPrimaries: postMux.colorPrimaries ?? null,
+          colorTransfer: postMux.colorTransfer ?? null,
+          colorRange: postMux.colorRange ?? null,
+          videoProfile: postMux.profile ?? null,
+          videoLevel: postMux.level ?? null,
+          lufs: postMux.lufs ?? null,
+          truePeakDbtp: postMux.truePeakDbtp ?? null,
+          masterSizeMb,
+          auditPath,
+          auditSizeMb,
+          auditResolution,
+          ...(telemetrySync ? { telemetrySync } : {}),
+          summary: stdoutLines.join('\n').trim(),
+          stderr: stderrText.trim() || undefined,
+        };
+
+        job.state = 'done';
+        job.progressPct = 100;
+        job.etaSec = 0;
+        job.stage = 'complete';
+        job.finishedAt = Date.now();
+        job.result = finalResult;
+        await persistRenderJob(job);
+        resolve(finalResult);
+      } catch (err) {
+        job.state = 'error';
+        job.error = err.message || String(err);
+        job.finishedAt = Date.now();
+        await cleanupJobTempArtifacts(tempPath);
+        await persistRenderJob(job);
+        reject(err);
+      }
+    });
+  });
+
+  // Prevent unhandled rejection when running asynchronously in background
+  job.promise.catch(() => {});
+  return job;
 }
 
 const TOOLS = [
@@ -2522,7 +3451,7 @@ const TOOLS = [
         mediaPaths: { type: 'array', items: { type: 'string' }, description: 'Optional local file paths to probe & register before resolving clips.' },
         timingsJsonPath: { type: 'string', description: 'Optional word/scene timings JSON path to auto-resolve clip onWord + offsetSec timestamps to exact frame-aligned startSec.' },
         tracks: { type: 'array', items: { type: 'object' } },
-        clips: { type: 'array', items: { type: 'object' }, description: 'Each clip may reference mediaId, mediaName, or mediaPath, and optionally onWord + offsetSec, kind="effect" + effect:{type,intensity,punchScale,easing}, or inline effects[].' },
+        clips: { type: 'array', items: { type: 'object' }, description: 'Each clip may reference mediaId, mediaName, or mediaPath, and optionally onWord + offsetSec, kenBurns:{enabled?,startScale,endScale,panX?,panY?,startPanX?,startPanY?,easing?}, kind="effect" + effect:{type,intensity,punchScale,easing}, or inline effects[]. Static images have infinite duration (no 5s loop seam).' },
         captions: { type: 'array', items: { type: 'object' } },
         captionPreset: { type: 'string', enum: ['clean-auto', 'hormozi-pop', 'hyper-meme', 'podcast-minimal'] },
         captionStyle: { type: 'object' },
@@ -2556,12 +3485,12 @@ const TOOLS = [
   },
   {
     name: 'vektor_add_graphic',
-    description: 'Add a native declarative 2x-supersampled cached graphic clip (Roadmap 1.2) — replaces external Python Pillow scripts! Supports "pill-badge" (with easeOutBack bounce pop-in), "freeze-callout" (spotlight vignette + glowing oval + directional arrow + dark accent card, draggable live in vektor.exe), and "seam-divider".',
+    description: 'Add a native declarative 2x-supersampled cached graphic clip — replaces external Python Pillow scripts! Supports "pill-badge" (easeOutBack bounce pop-in), "freeze-callout" (spotlight vignette + glowing oval + arrow + accent card), "seam-divider", and "lower-third-pill" (16:9 YouTube-safe title/subtitle pill anchored bottom-left or bottom-center with >= 90px default bottom clearance).',
     inputSchema: {
       type: 'object',
       properties: {
         projectPath: { type: 'string' },
-        template: { type: 'string', enum: ['pill-badge', 'freeze-callout', 'seam-divider'] },
+        template: { type: 'string', enum: ['pill-badge', 'freeze-callout', 'seam-divider', 'lower-third-pill'] },
         trackId: { type: 'string', description: 'Defaults to "v3" (auto-created above V2).' },
         startSec: { type: 'number' },
         durationSec: { type: 'number' },
@@ -2569,6 +3498,12 @@ const TOOLS = [
         pill: { type: 'object', description: '{ segments: [{ text, color }], bgColor?, borderColor?, glowColor?, yPosition, xPosition?, fontSize?, popInAnim?: true }' },
         callout: { type: 'object', description: '{ sourceClipId?, freezeAtSec?, spotlight?: { cx, cy, rx, ry, dimAlpha }, ring?: { color, glowColor?, widthPx? }, card?: { x, y, w, h, accentColor, lines: [{ text, color, size? }] }, arrow?: { from: [x,y], to: [x,y], color, widthPx? }, panelRect?: { x, y, w, h } }' },
         divider: { type: 'object', description: '{ orientation?: "horizontal", position: 0.3833, heightPx: 4, color: "#FACC15", shadowPx: 4 }' },
+        lowerThird: { type: 'object', description: '{ title, subtitle?, accentColor?: "#FACC15", anchor?: "bottom-left"|"bottom-center", bottomMarginPx?: 112, bgColor?, bgAlpha?, titleColor?, subtitleColor?, marginX?, fontFamily? }' },
+        title: { type: 'string', description: 'Shorthand for lowerThird.title when template="lower-third-pill".' },
+        subtitle: { type: 'string', description: 'Shorthand for lowerThird.subtitle when template="lower-third-pill".' },
+        accentColor: { type: 'string', description: 'Shorthand for lowerThird.accentColor when template="lower-third-pill".' },
+        anchor: { type: 'string', enum: ['bottom-left', 'bottom-center'], description: 'Shorthand for lowerThird.anchor.' },
+        bottomMarginPx: { type: 'number', description: 'Shorthand for lowerThird.bottomMarginPx (default 112px @ 1080p, above YouTube 90px scrubber).' },
         reloadInApp: { type: 'boolean' },
       },
       required: ['projectPath', 'template', 'startSec', 'durationSec'],
@@ -2617,7 +3552,7 @@ const TOOLS = [
   },
   {
     name: 'vektor_update_clip',
-    description: 'Patch any clip properties (timing, speed, volume, transform/shake/shakeMode/viewportMask/blendMode/crop, color/LUT, transitions, chromaKey, mask, audioFx, text, graphic).',
+    description: 'Patch any clip properties (timing, speed, volume, transform/shake/shakeMode/viewportMask/blendMode/crop, kenBurns sub-pixel zoom/pan, color/LUT, transitions, chromaKey, mask, audioFx, text, graphic).',
     inputSchema: {
       type: 'object',
       properties: {
@@ -2833,7 +3768,7 @@ const TOOLS = [
   },
   {
     name: 'vektor_render_project',
-    description: 'Hardware-render any .vektor project to zero-drift CFR broadcast-compliant MP4 (High profile, BT.709 VUI) via Vektor Rust AMD AMF GPU engine. Supports audioMode ("passthrough" | "encode" | "loudnorm"), loopSafeFadeMs, profile ("master" | "audit"), alsoExportAuditPath, drawSafeZones, and returns exact post-mux bytes, durationSec, nbFrames, colorSpace, lufs, and truePeakDbtp.',
+    description: 'Hardware-render any .vektor project to zero-drift CFR broadcast-compliant MP4 (High profile, BT.709 VUI) via Vektor Rust AMD AMF GPU engine. Uses atomic temp-file replacement, identity-transform fast-path, sub-pixel Catmull-Rom Ken Burns, same-track V2+ xfade, and process-tree orphan cleanup. Set async:true for long-form renders (>2 min) and poll progress via vektor_render_status(jobId). Supports aspect-aware profile:"audit" (1280x720 for 16:9, 720x1280 for 9:16, 720x720 for 1:1).',
     inputSchema: {
       type: 'object',
       properties: {
@@ -2842,16 +3777,55 @@ const TOOLS = [
         codec: { type: 'string', enum: ['h264_amf', 'hevc_amf', 'libx264'] },
         qualityQp: { type: 'number' },
         mode: { type: 'string', enum: ['smart', 'full', 'lossless'] },
+        async: { type: 'boolean', description: 'Default false. When true, returns { jobId, tempPath, state: "running" } immediately and runs in background; poll with vektor_render_status.' },
+        timeoutSec: { type: 'number', description: 'Optional timeout in seconds (default 600 for sync; 0 = unlimited for async). Terminates full process tree on timeout.' },
         audioMode: { type: 'string', enum: ['passthrough', 'encode', 'loudnorm'], description: 'Default "passthrough" (-c:a copy when untouched; falls back to encode when mixing/FX active). "loudnorm" runs 2-pass EBU R128 (I=-14, TP=-1.5, LRA=7, 256k AAC 48kHz stereo).' },
         loopSafeFadeMs: { type: 'number', description: 'Optional loop-safe hsin fade-out duration in ms (e.g. 45 -> 10ms fade-in + 45ms fade-out to exact 0.000 EOF sample).' },
         audioBitrateKbps: { type: 'number', description: 'Optional AAC bitrate override (default 256 for master, 128 for audit).' },
-        profile: { type: 'string', enum: ['master', 'audit'], description: 'Default "master". "audit" renders directly at 720p@30fps (<15 MB).' },
-        alsoExportAuditPath: { type: 'string', description: 'Optional path to also transcode a neutral 720x1280@30fps (-c:a copy, <15 MB) QC copy immediately after master render.' },
-        drawSafeZones: { type: 'boolean', description: 'Default false. Burns TikTok/Shorts UI safe-zone guides onto the render for QA.' },
-        syncQaReportPath: { type: 'string', description: 'Optional path to qa_report.json to automatically sync final rendered MP4 telemetry (bytes, durationSec, nbFrames, LUFS, truePeakDbtp, color VUI).' },
-        syncPostingKitPath: { type: 'string', description: 'Optional path to POSTING_KIT.md to automatically sync final rendered MP4 file size, duration, loudness, and true peak.' },
+        profile: { type: 'string', enum: ['master', 'audit'], description: 'Default "master". "audit" renders aspect-aware 720p@30fps (1280x720 for 16:9, 720x1280 for 9:16, 720x720 for 1:1).' },
+        alsoExportAuditPath: { type: 'string', description: 'Optional path to also transcode an aspect-aware 720p@30fps (-c:a copy) QC copy immediately after master render.' },
+        drawSafeZones: { type: 'boolean', description: 'Default false. Burns TikTok/Shorts (9:16) or YouTube 90px bottom scrubber (16:9) safe-zone guides onto the render for QA.' },
+        syncQaReportPath: { type: 'string', description: 'Optional path to qa_report.json to automatically sync final rendered MP4 telemetry.' },
+        syncPostingKitPath: { type: 'string', description: 'Optional path to POSTING_KIT.md to automatically sync final rendered MP4 telemetry.' },
       },
       required: ['projectPath'],
+    },
+  },
+  {
+    name: 'vektor_render_status',
+    description: 'Poll progress, FPS, ETA, and final result of an async vektor_render_project job, list active/completed jobs, or cancel a running job (terminating its full bench_project + ffmpeg process tree and deleting temp artifacts).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        jobId: { type: 'string', description: 'Job ID returned by vektor_render_project(async: true). Omit to list all tracked render jobs.' },
+        cancel: { type: 'boolean', description: 'When true, cancels the running job and kills its entire process tree immediately.' },
+      },
+    },
+  },
+  {
+    name: 'vektor_clean_dialogue',
+    description: 'Crash-safe 3-pass dialogue cleanup preset for voiceover/narration on Windows: Pass 1 decodes 48 kHz WAV (+ optional adeclick), Pass 2 runs ISOLATED arnndn neural denoiser (bd.rnnn/sh.rnnn, consonant-safe default mix=0.68, preventing Windows FFmpeg exit 3221225477 crashes), Pass 3 applies highpass (80 Hz) + room de-box (-3 dB @ 380 Hz) + vocal presence (+3 dB @ 3.6 kHz) + limiter (+ optional 2-pass loudnorm and video stream-copy remux).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        inputPath: { type: 'string', description: 'Source audio or video file containing dialogue.' },
+        outputPath: { type: 'string', description: 'Optional destination path (defaults to <stem>_clean.wav or <stem>_clean.mp4 when remuxVideo=true).' },
+        denoise: { type: 'boolean', description: 'Run isolated RNNoise arnndn pass (default true).' },
+        model: { type: 'string', description: 'RNNoise model: "bd" (default, beguiling-drafter), "sh" (somnolent-hogwash), or custom .rnnn file path.' },
+        mix: { type: 'number', description: 'RNNoise wet/dry mix 0..1 (default 0.68; consonant-safe range 0.60–0.75).' },
+        highpassHz: { type: 'number', description: 'High-pass rumble cutoff in Hz (default 80; 0 to disable).' },
+        deClick: { type: 'boolean', description: 'Run isolated adeclick pass before arnndn (default true).' },
+        roomDebox: { description: 'Room de-box cut at 380 Hz: true (-3 dB, default), false (off), or numeric dB (-12..0).' },
+        presence: { description: 'Vocal presence boost at 3.6 kHz: true (+3 dB, default), false (off), or numeric dB (-6..12).' },
+        normalize: { type: 'boolean', description: 'Optional 2-pass EBU R128 loudness normalization (default false).' },
+        targetLufs: { type: 'number', description: 'Target LUFS when normalize=true (default -16.0).' },
+        targetTruePeakDbtp: { type: 'number', description: 'Target True Peak dBTP when normalize=true (default -1.5).' },
+        remuxVideo: { type: 'boolean', description: 'When input has video, stream-copy video + mux cleaned AAC audio into output container (default false).' },
+        projectPath: { type: 'string', description: 'Optional .vektor project to update clipId mediaId with the cleaned file.' },
+        clipId: { type: 'string', description: 'Optional clip ID in projectPath to swap onto the cleaned audio/remuxed file.' },
+        reloadInApp: { type: 'boolean' },
+      },
+      required: ['inputPath'],
     },
   },
   {
@@ -2876,7 +3850,7 @@ const TOOLS = [
   },
   {
     name: 'vektor_contact_sheet',
-    description: 'Fast vision-token-saving labeled JPEG contact sheet (~1.5-2.5s via FFmpeg multi-seek + tile). Produces ONE tiled grid with corner labels (f=N | T.TTs | lum=Y) and optional 9:16 safe-zone guides (x=920 rail, y=1210 caption line, 1:1 y=420..1500).',
+    description: 'Fast vision-token-saving labeled JPEG contact sheet (~1.5-2.5s via FFmpeg multi-seek + tile). Produces ONE tiled grid with corner labels (f=N | T.TTs | lum=Y) and optional safe-zone guides (9:16 TikTok/Shorts rails OR 16:9 YouTube bottom 90px scrubber bar + 5%/10% safe boxes).',
     inputSchema: {
       type: 'object',
       properties: {
@@ -2887,7 +3861,7 @@ const TOOLS = [
         cols: { type: 'number', description: 'Grid columns (default 3).' },
         tileWidth: { type: 'number', description: 'Each tile width in px (default 360).' },
         drawLabels: { type: 'boolean', description: 'Burn corner frame/time/luma label on each tile (default true).' },
-        drawSafeZones: { type: 'boolean', description: 'Draw x=920 right-rail, y=1210 caption-line, and 1:1 safe-zone guides (default false).' },
+        drawSafeZones: { type: 'boolean', description: 'Draw 9:16 TikTok/Shorts OR 16:9 YouTube 90px bottom scrubber + 5%/10% safe-zone guides (default false).' },
       },
       required: ['mediaPath', 'outputPath'],
     },
@@ -2980,6 +3954,7 @@ async function handleToolCall(name, args = {}) {
           durationSec: Math.round((c.durationSec || 0) * 1000) / 1000,
           sourceInSec: Math.round((c.sourceInSec || 0) * 1000) / 1000,
           speed: c.speed, volume: c.volume, muted: c.muted, transform: c.transform, lutId: c.color?.lutId,
+          kenBurns: c.kenBurns || undefined,
           keyframes: Object.fromEntries(Object.entries(c.keyframes || {}).filter(([, v]) => Array.isArray(v) && v.length > 0)),
           transitionIn: c.transitionIn, transitionOut: c.transitionOut,
           chromaKey: c.chromaKey?.enabled ? c.chromaKey : undefined,
@@ -3013,10 +3988,12 @@ async function handleToolCall(name, args = {}) {
           matchedVideo = true;
         }
         const isAudio = info.mediaType === 'audio';
+        const isImage = info.mediaType === 'image';
         const startSec = isAudio ? a1Cursor : v1Cursor;
         clips.push({
           id: uid('clip'), trackId: isAudio ? 'a1' : 'v1', mediaId: info.id, kind: info.mediaType, name: info.name,
-          startSec, durationSec: Math.max(0.25, info.durationSec), sourceInSec: 0, sourceDurationSec: Math.max(0.25, info.durationSec),
+          startSec, durationSec: Math.max(0.25, info.durationSec), sourceInSec: 0,
+          sourceDurationSec: isImage ? INFINITE_IMAGE_DURATION_SEC : Math.max(0.25, info.durationSec),
           speed: 1, volume: 1, muted: false, fadeInSec: 0, fadeOutSec: 0, linkedToClipId: null,
           transform: defaultTransform(), color: defaultColorGrade(), keyframes: {}, chromaKey: defaultChromaKey(), mask: defaultMask(), audioFx: defaultAudioFx(),
           transitionIn: null, transitionOut: null, text: null, graphic: null,
@@ -3209,7 +4186,9 @@ async function handleToolCall(name, args = {}) {
         for (let i = 0; i + 1 < list.length; i++) {
           const a = list[i];
           const b = list[i + 1];
-          if (a.startSec + a.durationSec > b.startSec + 0.03) {
+          const isIntentionalDissolve =
+            a.transitionOut?.kind === 'cross-dissolve' || b.transitionIn?.kind === 'cross-dissolve';
+          if (!isIntentionalDissolve && a.startSec + a.durationSec > b.startSec + 0.03) {
             warnings.push(`Overlapping video clips on ${tid}: "${a.id}" (${(a.startSec + a.durationSec).toFixed(2)}s) overlaps "${b.id}" (${b.startSec.toFixed(2)}s).`);
           }
         }
@@ -3490,6 +4469,18 @@ async function handleToolCall(name, args = {}) {
           },
         };
         defaultName = (graphic.callout.card?.lines?.[0]?.text || 'Freeze Callout').slice(0, 28);
+      } else if (template === 'lower-third-pill') {
+        const ltRaw = {
+          ...(args.lowerThird || {}),
+          ...(args.title !== undefined ? { title: args.title } : {}),
+          ...(args.subtitle !== undefined ? { subtitle: args.subtitle } : {}),
+          ...(args.accentColor !== undefined ? { accentColor: args.accentColor } : {}),
+          ...(args.anchor !== undefined ? { anchor: args.anchor } : {}),
+          ...(args.bottomMarginPx !== undefined ? { bottomMarginPx: args.bottomMarginPx } : {}),
+        };
+        const lowerThird = normalizeLowerThirdGraphic(ltRaw);
+        graphic = { template: 'lower-third-pill', lowerThird };
+        defaultName = lowerThird.title.slice(0, 28) || 'Lower-Third Pill';
       } else {
         const d = args.divider || {};
         graphic = {
@@ -3586,11 +4577,13 @@ async function handleToolCall(name, args = {}) {
         }
         const trackId = args.trackId || (asset.mediaType === 'audio' ? 'a1' : 'v1');
         const trackTail = proj.clips.filter((c) => c.trackId === trackId).reduce((m, c) => Math.max(m, (c.startSec || 0) + (c.durationSec || 0)), 0);
+        const isImage = asset.mediaType === 'image';
         newClip = {
           id: uid('clip'), trackId, mediaId: asset.id, kind: asset.mediaType, name: asset.name,
           startSec: args.startSec !== undefined ? args.startSec : trackTail,
-          durationSec: args.durationSec ?? Math.max(0.25, asset.durationSec),
-          sourceInSec: args.sourceInSec ?? 0, sourceDurationSec: Math.max(0.25, asset.durationSec),
+          durationSec: args.durationSec ?? (isImage ? 5.0 : Math.max(0.25, asset.durationSec)),
+          sourceInSec: args.sourceInSec ?? 0,
+          sourceDurationSec: isImage ? INFINITE_IMAGE_DURATION_SEC : Math.max(0.25, asset.durationSec),
           speed: 1, volume: 1, muted: false, fadeInSec: 0, fadeOutSec: 0, linkedToClipId: null,
           transform: defaultTransform(), color: defaultColorGrade(), keyframes: {}, chromaKey: defaultChromaKey(), mask: defaultMask(), audioFx: defaultAudioFx(),
           transitionIn: null, transitionOut: null, text: null, graphic: null,
@@ -3613,6 +4606,11 @@ async function handleToolCall(name, args = {}) {
         ...c, ...p,
         transform: p.transform ? mergeObj(c.transform || defaultTransform(), p.transform) : c.transform,
         color: p.color ? mergeObj(c.color || defaultColorGrade(), p.color) : c.color,
+        kenBurns: p.kenBurns === null
+          ? undefined
+          : p.kenBurns
+            ? normalizeKenBurns({ ...(c.kenBurns || {}), ...p.kenBurns }, `clip "${c.id}".kenBurns`)
+            : c.kenBurns,
         chromaKey: p.chromaKey ? mergeObj(c.chromaKey || defaultChromaKey(), p.chromaKey) : c.chromaKey,
         mask: p.mask ? mergeObj(c.mask || defaultMask(), p.mask) : c.mask,
         audioFx: p.audioFx ? mergeObj(c.audioFx || defaultAudioFx(), p.audioFx) : c.audioFx,
@@ -4340,105 +5338,90 @@ async function handleToolCall(name, args = {}) {
       const outPath = args.outputPath ? resolveProjectPath(args.outputPath) : path.join(os.tmpdir(), `${baseName}_${profile}.mp4`);
       await fsp.mkdir(path.dirname(outPath), { recursive: true });
       const codec = args.codec || 'h264_amf';
-      const qp = String(args.qualityQp ?? (profile === 'audit' ? 25 : 20));
+      const qp = Number(args.qualityQp ?? (profile === 'audit' ? 25 : 20));
       const mode = args.mode || 'smart';
       const audioMode = args.audioMode || 'passthrough';
       if (!VALID_AUDIO_MODES.has(audioMode)) {
         throw new Error(`Validation error: invalid audioMode "${audioMode}" (must be passthrough, encode, or loudnorm)`);
       }
       const loopSafeFadeMs = Math.max(0, Math.round(requireFiniteNumber(args.loopSafeFadeMs, 'loopSafeFadeMs', 0)));
+      const audioBitrateKbps =
+        args.audioBitrateKbps !== undefined
+          ? Math.max(96, Math.min(320, Math.round(requireFiniteNumber(args.audioBitrateKbps, 'audioBitrateKbps'))))
+          : undefined;
+      const isAsync = Boolean(args.async);
+      const timeoutSec =
+        args.timeoutSec !== undefined
+          ? Math.max(0, requireFiniteNumber(args.timeoutSec, 'timeoutSec'))
+          : isAsync
+            ? 0
+            : 600;
 
-      const cliArgs = [absProj, outPath, codec, qp, mode, '--audio-mode', audioMode];
-      if (loopSafeFadeMs > 0) cliArgs.push('--loop-safe-fade-ms', String(loopSafeFadeMs));
-      if (args.audioBitrateKbps !== undefined) {
-        const abr = Math.max(96, Math.min(320, Math.round(requireFiniteNumber(args.audioBitrateKbps, 'audioBitrateKbps'))));
-        cliArgs.push('--audio-bitrate', String(abr));
-      }
-      if (profile === 'audit') cliArgs.push('--audit');
-      if (args.drawSafeZones) cliArgs.push('--safe-zones');
-
-      const { stdout, stderr } = await execFileAsync(
-        bins.renderCli,
-        cliArgs,
-        { cwd: WORKSPACE, windowsHide: true, timeout: 600_000, maxBuffer: 8 * 1024 * 1024 }
-      );
-      const postMux = await probeRenderedOutput(bins, outPath);
-      const masterSizeMb = postMux ? Math.round((postMux.bytes / (1024 * 1024)) * 100) / 100 : null;
-      const telemetrySync =
-        (args.syncQaReportPath || args.syncPostingKitPath) && postMux
-          ? await syncTelemetryArtifacts(outPath, postMux, {
-              syncQaReportPath: args.syncQaReportPath,
-              syncPostingKitPath: args.syncPostingKitPath,
-            })
-          : null;
-
-      // Optional one-click neutral Audit QC copy (720x1280 @ 30fps, -c:a copy, <15 MB)
-      let auditPath = null;
-      let auditSizeMb = null;
-      if (args.alsoExportAuditPath && bins.ffmpeg && fs.existsSync(outPath)) {
-        auditPath = resolveProjectPath(args.alsoExportAuditPath);
-        await fsp.mkdir(path.dirname(auditPath), { recursive: true });
-        const masterProbe = await probeMediaFile(outPath);
-        const isPortrait = masterProbe.height > masterProbe.width;
-        const scaleExpr = isPortrait
-          ? 'scale=720:1280:flags=fast_bilinear,fps=30,setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709,format=nv12'
-          : 'scale=1280:720:flags=fast_bilinear,fps=30,setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709,format=nv12';
-        const auditArgs = [
-          '-y', '-hide_banner', '-loglevel', 'error', '-nostdin',
-          '-hwaccel', 'd3d11va', '-i', outPath,
-          '-vf', scaleExpr,
-          '-c:v', codec === 'libx264' ? 'libx264' : 'h264_amf',
-        ];
-        if (codec === 'libx264') {
-          auditArgs.push('-preset', 'veryfast', '-crf', '26', '-pix_fmt', 'yuv420p', '-profile:v', 'high', '-level', '4.0');
-        } else {
-          auditArgs.push('-usage', 'ultralowlatency', '-quality', 'speed', '-profile:v', 'high', '-level', '4.0', '-rc', 'cqp', '-qp_i', '25', '-qp_p', '27');
-        }
-        auditArgs.push(
-          '-colorspace', 'bt709', '-color_primaries', 'bt709', '-color_trc', 'bt709', '-color_range', 'tv',
-          '-bsf:v', 'h264_metadata=colour_primaries=1:transfer_characteristics=1:matrix_coefficients=1:video_full_range_flag=0',
-          '-c:a', 'copy', '-movflags', '+faststart', auditPath
-        );
-        try {
-          await execFileAsync(bins.ffmpeg, auditArgs, { windowsHide: true, timeout: 120_000 });
-        } catch {
-          await execFileAsync(
-            bins.ffmpeg,
-            ['-y', '-hide_banner', '-loglevel', 'error', '-nostdin', '-i', outPath, '-vf', scaleExpr.replace(',format=nv12', ',format=yuv420p'), '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '26', '-pix_fmt', 'yuv420p', '-profile:v', 'high', '-level', '4.0', '-colorspace', 'bt709', '-color_primaries', 'bt709', '-color_trc', 'bt709', '-color_range', 'tv', '-bsf:v', 'h264_metadata=colour_primaries=1:transfer_characteristics=1:matrix_coefficients=1:video_full_range_flag=0', '-c:a', 'copy', '-movflags', '+faststart', auditPath],
-            { windowsHide: true, timeout: 120_000 }
-          );
-        }
-        auditSizeMb = fs.existsSync(auditPath) ? Math.round((fs.statSync(auditPath).size / (1024 * 1024)) * 100) / 100 : null;
-      }
-
-      return {
-        projectPath: absProj,
-        outputPath: outPath,
-        profile,
-        drawSafeZones: Boolean(args.drawSafeZones),
+      const job = startRenderJob(bins, {
+        absProj,
+        outPath,
         codec,
-        qualityQp: Number(qp),
+        qp,
         mode,
         audioMode,
         loopSafeFadeMs,
-        bytes: postMux?.bytes ?? null,
-        durationSec: postMux?.durationSec ?? null,
-        nbFrames: postMux?.nbFrames ?? null,
-        colorSpace: postMux?.colorSpace ?? null,
-        colorPrimaries: postMux?.colorPrimaries ?? null,
-        colorTransfer: postMux?.colorTransfer ?? null,
-        colorRange: postMux?.colorRange ?? null,
-        videoProfile: postMux?.profile ?? null,
-        videoLevel: postMux?.level ?? null,
-        lufs: postMux?.lufs ?? null,
-        truePeakDbtp: postMux?.truePeakDbtp ?? null,
-        masterSizeMb,
-        auditPath,
-        auditSizeMb,
-        ...(telemetrySync ? { telemetrySync } : {}),
-        summary: stdout.trim(),
-        stderr: stderr.trim() || undefined,
-      };
+        audioBitrateKbps,
+        profile,
+        drawSafeZones: Boolean(args.drawSafeZones),
+        alsoExportAuditPath: args.alsoExportAuditPath || null,
+        syncQaReportPath: args.syncQaReportPath || null,
+        syncPostingKitPath: args.syncPostingKitPath || null,
+        timeoutMs: timeoutSec > 0 ? timeoutSec * 1000 : 0,
+      });
+
+      if (isAsync) {
+        return {
+          jobId: job.jobId,
+          state: job.state,
+          projectPath: absProj,
+          outputPath: outPath,
+          tempPath: job.tempPath,
+          pid: job.pid,
+          profile,
+          codec,
+          qualityQp: qp,
+          mode,
+          audioMode,
+          message: `Async render started. Poll progress with vektor_render_status({ jobId: "${job.jobId}" }).`,
+        };
+      }
+
+      return await job.promise;
+    }
+
+    case 'vektor_render_status': {
+      if (!args.jobId) {
+        const jobs = [...RENDER_JOBS.values()].map(summarizeRenderJob);
+        return { jobCount: jobs.length, jobs };
+      }
+      let job = RENDER_JOBS.get(args.jobId);
+      if (!job) {
+        // Check persisted metadata on disk in case server restarted
+        const diskPath = path.join(RENDER_JOBS_DIR, `${args.jobId}.json`);
+        if (fs.existsSync(diskPath)) {
+          return JSON.parse(await fsp.readFile(diskPath, 'utf8'));
+        }
+        throw new Error(`Render job not found: ${args.jobId}`);
+      }
+      if (args.cancel && job.state === 'running') {
+        job.cancelled = true;
+        job.state = 'cancelled';
+        job.finishedAt = Date.now();
+        await killProcessTree(job.pid);
+        await cleanupJobTempArtifacts(job.tempPath);
+        await persistRenderJob(job);
+      }
+      return summarizeRenderJob(job);
+    }
+
+    case 'vektor_clean_dialogue': {
+      const bins = getBinaries();
+      return runCleanDialogue(bins, args);
     }
 
     case 'vektor_preflight_qc': {
@@ -4645,7 +5628,7 @@ process.stdin.on('data', async (chunk) => {
 
     try {
       if (method === 'initialize') {
-        sendResponse({ jsonrpc: '2.0', id, result: { protocolVersion: (params && params.protocolVersion) || '2024-11-05', capabilities: { tools: {} }, serverInfo: { name: 'vektor_studio', version: '0.4.0' } } });
+        sendResponse({ jsonrpc: '2.0', id, result: { protocolVersion: (params && params.protocolVersion) || '2024-11-05', capabilities: { tools: {} }, serverInfo: { name: 'vektor_studio', version: '0.5.0' } } });
       } else if (method === 'ping') {
         sendResponse({ jsonrpc: '2.0', id, result: {} });
       } else if (method === 'tools/list') {

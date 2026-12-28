@@ -25,7 +25,35 @@ export type BlendMode = 'normal' | 'multiply' | 'screen' | 'overlay' | 'add';
 export type MaskShape = 'none' | 'rect' | 'ellipse';
 export type EasingKind = 'linear' | 'easeInOut' | 'easeOut' | 'easeOutBack';
 export type ShakeMode = 'smooth' | 'impact-burst';
-export type GraphicTemplateKind = 'pill-badge' | 'freeze-callout' | 'seam-divider';
+export type GraphicTemplateKind = 'pill-badge' | 'freeze-callout' | 'seam-divider' | 'lower-third-pill';
+
+export interface KenBurnsConfig {
+  enabled?: boolean;
+  startScale: number;
+  endScale: number;
+  panX?: number;
+  panY?: number;
+  startPanX?: number;
+  startPanY?: number;
+  easing?: EasingKind;
+}
+
+export interface LowerThirdPillGraphic {
+  title: string;
+  subtitle?: string;
+  accentColor: string;
+  bgColor?: string;
+  bgAlpha?: number;
+  titleColor?: string;
+  subtitleColor?: string;
+  borderColor?: string | null;
+  anchor?: 'bottom-left' | 'bottom-center';
+  bottomMarginPx?: number;
+  marginX?: number;
+  fontFamily?: string;
+  titleSize?: number;
+  subtitleSize?: number;
+}
 
 export interface ViewportMask {
   x: number; // 0..1 normalized from left
@@ -116,6 +144,7 @@ export interface GraphicConfig {
   pill?: PillBadgeGraphic | null;
   callout?: FreezeCalloutGraphic | null;
   divider?: SeamDividerGraphic | null;
+  lowerThird?: LowerThirdPillGraphic | null;
 }
 
 export type AspectPreset = '16:9' | '9:16' | '1:1' | '4:5';
@@ -166,6 +195,9 @@ export interface AudioFxConfig {
   eqMidDb: number; // -12..12
   eqHighDb: number; // -12..12
   normalize: boolean;
+  deClick?: boolean;
+  roomDeboxDb?: number;
+  presenceDb?: number;
 }
 
 export type TextAnimationKind =
@@ -315,6 +347,7 @@ export interface TimelineClip {
   transform: ClipTransform;
   color: ColorGrade;
   keyframes: Partial<Record<KeyframableProperty, Keyframe[]>>;
+  kenBurns?: KenBurnsConfig | null;
   chromaKey?: ChromaKeyConfig;
   mask?: MaskConfig;
   audioFx?: AudioFxConfig;
@@ -590,6 +623,28 @@ export function defaultDividerGraphic(): GraphicConfig {
       heightPx: 4,
       color: '#FACC15',
       shadowPx: 4,
+    },
+  };
+}
+
+export function defaultLowerThirdGraphic(): GraphicConfig {
+  return {
+    template: 'lower-third-pill',
+    lowerThird: {
+      title: 'Chapter Title',
+      subtitle: 'Subtitle · Year',
+      accentColor: '#FACC15',
+      bgColor: '#0F1420',
+      bgAlpha: 0.92,
+      titleColor: '#FFFFFF',
+      subtitleColor: '#CBD5E1',
+      borderColor: null,
+      anchor: 'bottom-left',
+      bottomMarginPx: 112,
+      marginX: 0.05,
+      fontFamily: 'Segoe UI',
+      titleSize: 0,
+      subtitleSize: 0,
     },
   };
 }

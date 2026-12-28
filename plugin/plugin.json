@@ -1,7 +1,7 @@
 {
   "name": "vektor",
   "displayName": "Vektor Studio",
-  "version": "0.2.0",
+  "version": "0.5.0",
   "description": "Direct control of the local Vektor 4K video editor across any workspace: general multi-track editing, compositing, grading, long-form compilations, AMD AMF hardware rendering, plus specialized viral streamer clipping & zero-context QC auditing.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [

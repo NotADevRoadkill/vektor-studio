@@ -2,6 +2,7 @@ pub mod analyzer;
 pub mod ass_captions;
 pub mod graphics;
 pub mod pipeline;
+pub mod subpixel;
 pub mod types;
 
 pub use analyzer::{analyze_lossless_eligibility, LosslessEligibility};

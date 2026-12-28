@@ -5,8 +5,9 @@ use std::sync::Arc;
 use std::time::Instant;
 use vektor_lib::export::types::{
     ExportAudioFx, ExportCaption, ExportCaptionStyle, ExportChromaKey, ExportClip,
-    ExportClipEffect, ExportColorGrade, ExportEffectConfig, ExportGraphicConfig, ExportKeyframes,
-    ExportMask, ExportRequest, ExportTextStyle, ExportTrack, ExportTransform, ExportTransition,
+    ExportClipEffect, ExportColorGrade, ExportEffectConfig, ExportGraphicConfig, ExportKenBurns,
+    ExportKeyframes, ExportMask, ExportRequest, ExportTextStyle, ExportTrack, ExportTransform,
+    ExportTransition,
 };
 use vektor_lib::export::{analyze_lossless_eligibility, run_export_with_handle, ExportController};
 use vektor_lib::ffmpeg::{FfmpegBinaries, MediaInfo};
@@ -62,6 +63,8 @@ struct ProjectClip {
     #[serde(default)]
     keyframes: ExportKeyframes,
     #[serde(default)]
+    ken_burns: Option<ExportKenBurns>,
+    #[serde(default)]
     chroma_key: ExportChromaKey,
     #[serde(default)]
     mask: ExportMask,
@@ -79,6 +82,28 @@ struct ProjectClip {
     effect: Option<ExportEffectConfig>,
     #[serde(default)]
     effects: Vec<ExportClipEffect>,
+}
+
+fn compute_audit_dimensions(src_w: u32, src_h: u32) -> (u32, u32) {
+    let w = src_w.max(16);
+    let h = src_h.max(16);
+    if w == h {
+        return (720, 720);
+    }
+    let ar = w as f64 / h as f64;
+    if w > h {
+        if (ar - 16.0 / 9.0).abs() < 0.05 {
+            (1280, 720)
+        } else {
+            let aw = ((((720.0 * ar).round() as u32).clamp(360, 1280)) / 2) * 2;
+            (aw, 720)
+        }
+    } else if (1.0 / ar - 16.0 / 9.0).abs() < 0.05 {
+        (720, 1280)
+    } else {
+        let ah = ((((720.0 / ar).round() as u32).clamp(360, 1280)) / 2) * 2;
+        (720, ah)
+    }
 }
 
 fn parse_flag_value(args: &[String], flag: &str) -> Option<String> {
@@ -201,6 +226,7 @@ async fn main() {
                 transform: c.transform,
                 color: c.color,
                 keyframes: c.keyframes,
+                ken_burns: c.ken_burns,
                 chroma_key: c.chroma_key,
                 mask: c.mask,
                 audio_fx: c.audio_fx,
@@ -215,11 +241,8 @@ async fn main() {
         .collect();
 
     let (out_w, out_h, out_fps, out_qp) = if flag_audit {
-        if proj.height > proj.width {
-            (720, 1280, proj.fps.min(30.0), quality_qp.max(25))
-        } else {
-            (1280, 720, proj.fps.min(30.0), quality_qp.max(25))
-        }
+        let (aw, ah) = compute_audit_dimensions(proj.width, proj.height);
+        (aw, ah, proj.fps.min(30.0), quality_qp.max(25))
     } else {
         (proj.width, proj.height, proj.fps, quality_qp)
     };

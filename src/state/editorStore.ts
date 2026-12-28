@@ -6,6 +6,7 @@ import {
   defaultChromaKey,
   defaultColorGrade,
   defaultDividerGraphic,
+  defaultLowerThirdGraphic,
   defaultMask,
   defaultPillGraphic,
   defaultTextStyle,
@@ -24,6 +25,7 @@ import {
   type ExportProgressEvent,
   type GraphicConfig,
   type GraphicTemplateKind,
+  type KenBurnsConfig,
   type Keyframe,
   type KeyframableProperty,
   type MaskConfig,
@@ -182,6 +184,7 @@ export interface EditorState {
   deleteSelectedClip: (ripple?: boolean) => void;
   updateClipProps: (clipId: string, patch: Partial<TimelineClip>, commitHistory?: boolean) => void;
   updateClipTransform: (clipId: string, patch: Partial<ClipTransform>, commitHistory?: boolean) => void;
+  updateClipKenBurns: (clipId: string, patch: Partial<KenBurnsConfig> | null, commitHistory?: boolean) => void;
   updateClipColor: (clipId: string, patch: Partial<ColorGrade>, commitHistory?: boolean) => void;
   updateClipChromaKey: (clipId: string, patch: Partial<ChromaKeyConfig>, commitHistory?: boolean) => void;
   updateClipMask: (clipId: string, patch: Partial<MaskConfig>, commitHistory?: boolean) => void;
@@ -704,6 +707,7 @@ export const useEditorStore = create<EditorState>((set, get) => ({
     // Auto-match sequence resolution/fps on first video clip
     const isFirstVideo = s.clips.filter((c) => c.kind === 'video').length === 0 && asset.mediaType === 'video';
 
+    const isImage = asset.mediaType === 'image';
     const newClip: TimelineClip = {
       id: uid('clip'),
       trackId,
@@ -713,7 +717,7 @@ export const useEditorStore = create<EditorState>((set, get) => ({
       startSec: insertStart,
       durationSec: Math.max(0.25, asset.durationSec),
       sourceInSec: 0,
-      sourceDurationSec: Math.max(0.25, asset.durationSec),
+      sourceDurationSec: isImage ? 86400 : Math.max(0.25, asset.durationSec),
       speed: 1,
       volume: 1,
       muted: false,
@@ -863,13 +867,17 @@ export const useEditorStore = create<EditorState>((set, get) => ({
         ? defaultPillGraphic()
         : template === 'freeze-callout'
           ? defaultCalloutGraphic()
-          : defaultDividerGraphic();
+          : template === 'lower-third-pill'
+            ? defaultLowerThirdGraphic()
+            : defaultDividerGraphic();
     const label =
       template === 'pill-badge'
         ? 'Hook Pill'
         : template === 'freeze-callout'
           ? 'Freeze Callout'
-          : 'Seam Divider';
+          : template === 'lower-third-pill'
+            ? 'Lower-Third Pill'
+            : 'Seam Divider';
     const topVideoTrack =
       [...s.tracks]
         .filter((tr) => tr.kind === 'video')
@@ -1075,7 +1083,10 @@ export const useEditorStore = create<EditorState>((set, get) => ({
 
       if (edge === 'left') {
         const maxDelta = clip.durationSec - minDur;
-        const minDelta = -Math.min(clip.startSec, clip.sourceInSec / clip.speed);
+        const minDelta =
+          clip.kind === 'video' || clip.kind === 'audio'
+            ? -Math.min(clip.startSec, clip.sourceInSec / clip.speed)
+            : -clip.startSec;
         const clamped = Math.max(minDelta, Math.min(maxDelta, deltaSec));
         nextStart = clip.startSec + clamped;
         nextDur = clip.durationSec - clamped;
@@ -1086,7 +1097,7 @@ export const useEditorStore = create<EditorState>((set, get) => ({
         const maxSourceDur =
           clip.kind === 'video' || clip.kind === 'audio'
             ? (clip.sourceDurationSec - clip.sourceInSec) / clip.speed
-            : 3600;
+            : 86400;
         nextDur = Math.max(minDur, Math.min(maxSourceDur, clip.durationSec + deltaSec));
       }
 
@@ -1256,6 +1267,26 @@ export const useEditorStore = create<EditorState>((set, get) => ({
       }),
     })),
 
+  updateClipKenBurns: (clipId, patch, commitHistory = false) =>
+    set((s) => ({
+      past: commitHistory ? [...s.past.slice(-(MAX_HISTORY - 1)), snapshotOf(s)] : s.past,
+      future: commitHistory ? [] : s.future,
+      revision: commitHistory ? s.revision + 1 : s.revision,
+      clips: s.clips.map((c) => {
+        if (c.id !== clipId) return c;
+        if (patch === null) return { ...c, kenBurns: null };
+        const base: KenBurnsConfig = c.kenBurns ?? {
+          enabled: true,
+          startScale: 1.0,
+          endScale: 1.05,
+          panX: 0,
+          panY: 0,
+          easing: 'linear',
+        };
+        return { ...c, kenBurns: { ...base, ...patch } };
+      }),
+    })),
+
   updateClipColor: (clipId, patch, commitHistory = false) =>
     set((s) => ({
       past: commitHistory ? [...s.past.slice(-(MAX_HISTORY - 1)), snapshotOf(s)] : s.past,
@@ -1333,6 +1364,7 @@ export const useEditorStore = create<EditorState>((set, get) => ({
             pill: patch.pill !== undefined ? patch.pill : c.graphic.pill,
             callout: patch.callout !== undefined ? patch.callout : c.graphic.callout,
             divider: patch.divider !== undefined ? patch.divider : c.graphic.divider,
+            lowerThird: patch.lowerThird !== undefined ? patch.lowerThird : c.graphic.lowerThird,
           },
         };
       }),

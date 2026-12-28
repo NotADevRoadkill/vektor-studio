@@ -630,9 +630,26 @@ export class WebGLCompositor {
           shakeDy = Math.cos(localTimeSec * 53) * Math.sin(localTimeSec * 31) * shakeAmt * 0.044;
         }
       }
-      const tx = evaluateKeyframedValue(clip, 'x', localTimeSec) + shakeDx;
-      const ty = evaluateKeyframedValue(clip, 'y', localTimeSec) + shakeDy;
-      const sc = evaluateKeyframedValue(clip, 'scale', localTimeSec);
+      const txBase = evaluateKeyframedValue(clip, 'x', localTimeSec) + shakeDx;
+      const tyBase = evaluateKeyframedValue(clip, 'y', localTimeSec) + shakeDy;
+      const scBase = evaluateKeyframedValue(clip, 'scale', localTimeSec);
+      let tx = txBase;
+      let ty = tyBase;
+      let sc = scBase;
+      const kb = clip.kenBurns;
+      if (kb && kb.enabled !== false) {
+        const rawP = Math.max(0, Math.min(1, localTimeSec / Math.max(1e-4, clip.durationSec)));
+        let p = rawP;
+        if (kb.easing === 'easeOut') p = 1 - Math.pow(1 - rawP, 3);
+        else if (kb.easing === 'easeInOut') p = 3 * rawP * rawP - 2 * rawP * rawP * rawP;
+        else if (kb.easing === 'easeOutBack') p = 1 + 2.70158 * Math.pow(rawP - 1, 3) + 1.70158 * Math.pow(rawP - 1, 2);
+        const kbScale = (kb.startScale ?? 1) + ((kb.endScale ?? 1.05) - (kb.startScale ?? 1)) * p;
+        const kbX = (kb.startPanX ?? 0) + (kb.panX ?? 0) * p;
+        const kbY = (kb.startPanY ?? 0) + (kb.panY ?? 0) * p;
+        sc *= Math.max(0.05, kbScale);
+        tx += kbX;
+        ty += kbY;
+      }
       const rot = (evaluateKeyframedValue(clip, 'rotation', localTimeSec) * Math.PI) / 180;
       const op = evaluateKeyframedValue(clip, 'opacity', localTimeSec);
       const mediaAspect = sw / Math.max(1, sh);
@@ -689,7 +706,13 @@ export class WebGLCompositor {
       this.bindColorUniforms(gl, effectiveColor);
       this.bindChromaAndMaskUniforms(gl, clip.chromaKey, clip.mask);
 
-      // Evaluate in/out transitions
+      // Evaluate in/out transitions (keep outgoing clip opaque under same-track overlapping cross-dissolve so V1 never bleeds through!)
+      const hasSameTrackNextOverlap = layers.some(
+        (other, oi) =>
+          oi > i &&
+          other.clip.trackId === clip.trackId &&
+          (other.clip.transitionIn?.kind === 'cross-dissolve' || clip.transitionOut?.kind === 'cross-dissolve')
+      );
       let transType = 0;
       let transProg = 1.0;
       if (clip.transitionIn && localTimeSec < clip.transitionIn.durationSec) {
@@ -697,6 +720,7 @@ export class WebGLCompositor {
         transProg = Math.max(0, Math.min(1, localTimeSec / Math.max(0.01, clip.transitionIn.durationSec)));
       } else if (
         clip.transitionOut &&
+        !hasSameTrackNextOverlap &&
         clip.durationSec - localTimeSec < clip.transitionOut.durationSec
       ) {
         transType = transitionCode(clip.transitionOut.kind);
@@ -1271,6 +1295,105 @@ export class WebGLCompositor {
               curX += spaceW;
             }
           });
+          ctx.restore();
+        } else if (g.template === 'lower-third-pill' && g.lowerThird) {
+          const lt = g.lowerThird;
+          const scaleH = oh / 1080;
+          const fam = lt.fontFamily || 'Segoe UI';
+          const title = (lt.title || '').trim();
+          const subtitle = (lt.subtitle || '').trim();
+          const hasSub = subtitle.length > 0;
+          let titleFs = (lt.titleSize && lt.titleSize > 8 ? lt.titleSize : 34) * scaleH;
+          let subFs = (lt.subtitleSize && lt.subtitleSize > 8 ? lt.subtitleSize : 21) * scaleH;
+
+          const accentW = 6 * scaleH;
+          const accentGap = 14 * scaleH;
+          const padLeft = 17 * scaleH;
+          const padRight = 23 * scaleH;
+          const padY = 14 * scaleH;
+          const maxPillW = ow * 0.86;
+          const maxTextW = Math.max(80, maxPillW - padLeft - accentW - accentGap - padRight);
+
+          ctx.save();
+          ctx.globalAlpha = baseAlpha;
+          ctx.font = `700 ${Math.round(titleFs)}px "${fam}", "Segoe UI", sans-serif`;
+          let titleW = ctx.measureText(title).width;
+          if (titleW > maxTextW && titleW > 1) {
+            titleFs = Math.max(14 * scaleH, titleFs * (maxTextW / titleW));
+            ctx.font = `700 ${Math.round(titleFs)}px "${fam}", "Segoe UI", sans-serif`;
+            titleW = ctx.measureText(title).width;
+          }
+
+          let subW = 0;
+          if (hasSub) {
+            ctx.font = `500 ${Math.round(subFs)}px "${fam}", "Segoe UI", sans-serif`;
+            subW = ctx.measureText(subtitle).width;
+            if (subW > maxTextW && subW > 1) {
+              subFs = Math.max(11 * scaleH, subFs * (maxTextW / subW));
+              ctx.font = `500 ${Math.round(subFs)}px "${fam}", "Segoe UI", sans-serif`;
+              subW = ctx.measureText(subtitle).width;
+            }
+          }
+
+          const contentW = Math.max(60 * scaleH, titleW, subW);
+          const pillW = Math.min(maxPillW, padLeft + accentW + accentGap + contentW + padRight);
+          const pillH = hasSub
+            ? titleFs * 1.22 + subFs * 1.2 + padY * 2
+            : titleFs * 1.24 + padY * 2;
+          const isCenter = lt.anchor === 'bottom-center';
+          const marginX = Math.max(0.02, Math.min(0.35, lt.marginX ?? 0.05));
+          const bottomMargin = Math.max(0, Math.min(480, lt.bottomMarginPx ?? 112)) * scaleH;
+
+          const kx = evaluateKeyframedValue(clip, 'x', localTimeSec);
+          const ky = evaluateKeyframedValue(clip, 'y', localTimeSec);
+          const x0 = (isCenter ? (ow - pillW) * 0.5 : marginX * ow) + kx * (ow * 0.5);
+          const y0 = oh - bottomMargin - pillH + ky * (oh * 0.5);
+          const rad = Math.max(12 * scaleH, Math.min(pillH * 0.5, pillH * 0.21));
+
+          ctx.shadowColor = 'rgba(0, 0, 0, 0.55)';
+          ctx.shadowBlur = 14 * scaleH;
+          ctx.shadowOffsetY = 4 * scaleH;
+          ctx.globalAlpha = baseAlpha * Math.max(0.2, Math.min(1, lt.bgAlpha ?? 0.92));
+          ctx.fillStyle = lt.bgColor || '#0F1420';
+          ctx.beginPath();
+          ctx.roundRect(x0, y0, pillW, pillH, rad);
+          ctx.fill();
+          ctx.shadowBlur = 0;
+          ctx.shadowOffsetY = 0;
+
+          ctx.globalAlpha = baseAlpha * (lt.borderColor ? 0.85 : 0.18);
+          ctx.strokeStyle = lt.borderColor || '#FFFFFF';
+          ctx.lineWidth = Math.max(1, 1.5 * scaleH);
+          ctx.stroke();
+
+          // Left accent bar
+          ctx.globalAlpha = baseAlpha;
+          const barY = y0 + padY * 0.65;
+          const barH = Math.max(16 * scaleH, pillH - padY * 1.3);
+          ctx.fillStyle = lt.accentColor || '#FACC15';
+          ctx.beginPath();
+          ctx.roundRect(x0 + padLeft, barY, accentW, barH, accentW * 0.5);
+          ctx.fill();
+
+          const textX = x0 + padLeft + accentW + accentGap;
+          ctx.textAlign = 'left';
+          ctx.textBaseline = 'middle';
+          if (hasSub) {
+            const gapY = 3 * scaleH;
+            const totalTextH = titleFs * 1.1 + gapY + subFs * 1.05;
+            const topY = y0 + (pillH - totalTextH) * 0.5;
+            ctx.font = `700 ${Math.round(titleFs)}px "${fam}", "Segoe UI", sans-serif`;
+            ctx.fillStyle = lt.titleColor || '#FFFFFF';
+            ctx.fillText(title, textX, topY + titleFs * 0.52);
+
+            ctx.font = `500 ${Math.round(subFs)}px "${fam}", "Segoe UI", sans-serif`;
+            ctx.fillStyle = lt.subtitleColor || '#CBD5E1';
+            ctx.fillText(subtitle, textX, topY + titleFs * 1.1 + gapY + subFs * 0.5);
+          } else {
+            ctx.font = `700 ${Math.round(titleFs)}px "${fam}", "Segoe UI", sans-serif`;
+            ctx.fillStyle = lt.titleColor || '#FFFFFF';
+            ctx.fillText(title, textX, y0 + pillH * 0.5);
+          }
           ctx.restore();
         }
       }

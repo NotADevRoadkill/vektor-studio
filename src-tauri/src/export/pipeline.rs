@@ -4,6 +4,9 @@ use crate::export::analyzer::{
 };
 use crate::export::ass_captions::{compile_ass_script, escape_ass_filter_path};
 use crate::export::graphics::{render_or_get_cached_graphic, RenderedGraphic};
+use crate::export::subpixel::{
+    clip_has_active_ken_burns, prepare_subpixel_clips, RenderedSubpixelClip,
+};
 use crate::export::types::{
     ExportClip, ExportColorGrade, ExportEffectConfig, ExportKeyframe, ExportRequest,
     ExportTextStyle, ExportTransform, ExportViewportMask,
@@ -210,6 +213,7 @@ pub struct PreparedInput {
     pub read_dur_sec: Option<f64>,
     pub use_hwaccel: bool,
     pub is_image: bool,
+    pub image_fps: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -579,12 +583,33 @@ pub fn prepare_clip_inputs_with_keyframes(
     graphics_map: &HashMap<String, RenderedGraphic>,
     keyframe_index: &KeyframeIndex,
 ) -> (Vec<PreparedInput>, HashMap<String, usize>) {
+    prepare_clip_inputs_full(
+        req,
+        registry,
+        d3d11va_available,
+        mode,
+        graphics_map,
+        &HashMap::new(),
+        keyframe_index,
+    )
+}
+
+pub fn prepare_clip_inputs_full(
+    req: &ExportRequest,
+    registry: &HashMap<String, MediaInfo>,
+    d3d11va_available: bool,
+    mode: InputMode,
+    graphics_map: &HashMap<String, RenderedGraphic>,
+    subpixel_map: &HashMap<String, RenderedSubpixelClip>,
+    keyframe_index: &KeyframeIndex,
+) -> (Vec<PreparedInput>, HashMap<String, usize>) {
     // On Vega 6 (VCN 2.0, 512 MB UMA), CPU AVX2 decode into L2-cached yuv420p is 41%-112% faster
     // than D3D11VA readback (GPU->RAM nv12->yuv420p + VCN encode contention) for <=1440p clips.
     // Reserve D3D11VA hardware decode exclusively for 4K+ streams (max 2 per FFmpeg worker).
     const MAX_HWACCEL_INPUTS: usize = 2;
 
     let fps = req.fps.clamp(15.0, 120.0);
+    let fps_rat = format_fps_rational(fps);
     let range_start_f = sec_to_frame(req.range_start_sec.unwrap_or(0.0).max(0.0), fps).max(0);
     let range_end_f = sec_to_frame(
         req.range_end_sec.unwrap_or(req.total_duration_sec),
@@ -640,10 +665,44 @@ pub fn prepare_clip_inputs_with_keyframes(
                     read_dur_sec: None,
                     use_hwaccel: false,
                     is_image: true,
+                    image_fps: Some(fps_rat.clone()),
                 });
                 clip_input_map.insert(clip.id.clone(), idx);
             }
             continue;
+        }
+
+        // Handle pre-rendered true floating-point sub-pixel motion clips (Ken Burns / smooth zoom)
+        if mode != InputMode::AudioOnly {
+            if let Some(sp) = subpixel_map.get(&clip.id) {
+                if track_map
+                    .get(clip.track_id.as_str())
+                    .map(|t| t.hidden)
+                    .unwrap_or(false)
+                {
+                    continue;
+                }
+                let norm_path = sp.path.to_string_lossy().to_lowercase();
+                if let Some(existing_idx) = inputs
+                    .iter()
+                    .position(|i| !i.is_image && i.path.to_string_lossy().to_lowercase() == norm_path)
+                {
+                    clip_input_map.insert(clip.id.clone(), existing_idx);
+                } else {
+                    let idx = inputs.len();
+                    inputs.push(PreparedInput {
+                        path: sp.path.clone(),
+                        seek_sec: 0.0,
+                        seek_frame: 0,
+                        read_dur_sec: None,
+                        use_hwaccel: false,
+                        is_image: false,
+                        image_fps: None,
+                    });
+                    clip_input_map.insert(clip.id.clone(), idx);
+                }
+                continue;
+            }
         }
 
         let Some(ref mid) = clip.media_id else { continue };
@@ -778,6 +837,7 @@ pub fn prepare_clip_inputs_with_keyframes(
             read_dur_sec: read_dur,
             use_hwaccel: want_hw,
             is_image,
+            image_fps: if is_image { Some(fps_rat.clone()) } else { None },
         });
         clip_input_map.insert(clip.id.clone(), idx);
     }
@@ -1152,6 +1212,158 @@ fn apply_fx_windows_to_stream(
     }
 }
 
+fn xfade_transition_name(kind: &str) -> Option<&'static str> {
+    match kind {
+        "cross-dissolve" => Some("fade"),
+        "wipe-left" => Some("wipeleft"),
+        "wipe-right" => Some("wiperight"),
+        "slide-left" => Some("slideleft"),
+        _ => None,
+    }
+}
+
+#[derive(Debug, Clone)]
+struct XfadeSeamInfo {
+    xfade_name: &'static str,
+    xfade_frames: i64,
+    prev_tail_pad_f: i64,
+    next_head_pad_f: i64,
+    seam_frame_in_range: i64,
+}
+
+/// Checks if two consecutive clips on the same overlay track (`order > 0`) should be joined with FFmpeg `xfade`
+/// BEFORE compositing over V1 (eliminating V1 bleed-through across V2+ cross-dissolves!).
+fn compute_same_track_xfade_seam(
+    a: &ExportClip,
+    b: &ExportClip,
+    a_start_f: i64,
+    a_end_f: i64,
+    b_start_f: i64,
+    b_end_f: i64,
+    fps: f64,
+) -> Option<XfadeSeamInfo> {
+    if a.track_id != b.track_id {
+        return None;
+    }
+    if !matches!(a.kind.as_str(), "image" | "video") || !matches!(b.kind.as_str(), "image" | "video") {
+        return None;
+    }
+    if a.chroma_key.enabled
+        || b.chroma_key.enabled
+        || (!a.mask.shape.is_empty() && a.mask.shape != "none")
+        || (!b.mask.shape.is_empty() && b.mask.shape != "none")
+        || (!a.transform.blend_mode.is_empty() && a.transform.blend_mode != "normal")
+        || (!b.transform.blend_mode.is_empty() && b.transform.blend_mode != "normal")
+    {
+        return None;
+    }
+
+    let tr_out = a
+        .transition_out
+        .as_ref()
+        .and_then(|t| xfade_transition_name(&t.kind).map(|xf| (xf, t.duration_sec)));
+    let tr_in = b
+        .transition_in
+        .as_ref()
+        .and_then(|t| xfade_transition_name(&t.kind).map(|xf| (xf, t.duration_sec)));
+
+    if tr_out.is_none() && tr_in.is_none() {
+        return None;
+    }
+
+    let a_frames = (a_end_f - a_start_f).max(1);
+    let b_frames = (b_end_f - b_start_f).max(1);
+    if a_frames < 3 || b_frames < 3 {
+        return None;
+    }
+
+    let xfade_name = tr_out.map(|x| x.0).or_else(|| tr_in.map(|x| x.0))?;
+    let gap_f = b_start_f - a_end_f;
+
+    if gap_f < 0 && b_end_f > a_end_f {
+        // Overlapping clips on same overlay track
+        let overlap_f = (-gap_f).min(a_frames - 1).min(b_frames - 1);
+        if overlap_f < 2 {
+            return None;
+        }
+        return Some(XfadeSeamInfo {
+            xfade_name,
+            xfade_frames: overlap_f,
+            prev_tail_pad_f: 0,
+            next_head_pad_f: 0,
+            seam_frame_in_range: b_start_f + overlap_f / 2,
+        });
+    }
+
+    if (-1..=2).contains(&gap_f) {
+        // Adjacent / abutting clips on same overlay track
+        let max_d = (a_frames.min(b_frames) - 1).max(2);
+        let (pre_f, post_f) = match (tr_out, tr_in) {
+            (Some((_, d_out)), Some((_, d_in))) => {
+                let d_f = sec_to_frame(((d_out + d_in) * 0.5).max(0.05), fps).clamp(2, max_d);
+                let pre = d_f / 2;
+                (pre, d_f - pre)
+            }
+            (Some((_, d_out)), None) => {
+                let d_f = sec_to_frame(d_out.max(0.05), fps).clamp(2, max_d);
+                (d_f, 0)
+            }
+            (None, Some((_, d_in))) => {
+                let d_f = sec_to_frame(d_in.max(0.05), fps).clamp(2, max_d);
+                (0, d_f)
+            }
+            (None, None) => return None,
+        };
+        let xfade_frames = pre_f + post_f;
+        if xfade_frames < 2 {
+            return None;
+        }
+        return Some(XfadeSeamInfo {
+            xfade_name,
+            xfade_frames,
+            prev_tail_pad_f: post_f + gap_f.max(0),
+            next_head_pad_f: pre_f,
+            seam_frame_in_range: a_end_f,
+        });
+    }
+
+    None
+}
+
+/// Collects protected `[start_f, end_f]` intervals around same-track overlay `xfade` seams so
+/// parallel turbo chunking never cuts through the middle of a V2+ cross-dissolve.
+fn collect_protected_xfade_windows(req: &ExportRequest, fps: f64) -> Vec<(i64, i64)> {
+    let track_map: HashMap<&str, _> = req.tracks.iter().map(|t| (t.id.as_str(), t)).collect();
+    let mut by_track: HashMap<&str, Vec<&ExportClip>> = HashMap::new();
+    for c in &req.clips {
+        let ord = track_map.get(c.track_id.as_str()).map(|t| t.order).unwrap_or(0);
+        let hidden = track_map.get(c.track_id.as_str()).map(|t| t.hidden).unwrap_or(false);
+        if ord > 0 && !hidden && matches!(c.kind.as_str(), "image" | "video") {
+            by_track.entry(c.track_id.as_str()).or_default().push(c);
+        }
+    }
+    let mut windows = Vec::new();
+    for (_, mut list) in by_track {
+        list.sort_by(|a, b| a.start_sec.total_cmp(&b.start_sec));
+        for pair in list.windows(2) {
+            let a = pair[0];
+            let b = pair[1];
+            let a_s = sec_to_frame(a.start_sec, fps);
+            let a_e = sec_to_frame(a.start_sec + a.duration_sec, fps);
+            let b_s = sec_to_frame(b.start_sec, fps);
+            let b_e = sec_to_frame(b.start_sec + b.duration_sec, fps);
+            if let Some(seam) = compute_same_track_xfade_seam(a, b, a_s, a_e, b_s, b_e, fps) {
+                let half = (seam.xfade_frames / 2 + 4).max(4);
+                windows.push((
+                    (seam.seam_frame_in_range - seam.next_head_pad_f - half).max(0),
+                    seam.seam_frame_in_range + seam.prev_tail_pad_f + half,
+                ));
+            }
+        }
+    }
+    windows
+}
+
 pub fn compile_filter_complex_with_graphics(
     req: &ExportRequest,
     inputs: &[PreparedInput],
@@ -1160,6 +1372,29 @@ pub fn compile_filter_complex_with_graphics(
     include_audio: bool,
     ass_path: Option<&Path>,
     graphics_map: &HashMap<String, RenderedGraphic>,
+) -> (String, bool) {
+    compile_filter_complex_full(
+        req,
+        inputs,
+        clip_input_map,
+        registry,
+        include_audio,
+        ass_path,
+        graphics_map,
+        &HashMap::new(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn compile_filter_complex_full(
+    req: &ExportRequest,
+    inputs: &[PreparedInput],
+    clip_input_map: &HashMap<String, usize>,
+    registry: &HashMap<String, MediaInfo>,
+    include_audio: bool,
+    ass_path: Option<&Path>,
+    graphics_map: &HashMap<String, RenderedGraphic>,
+    subpixel_map: &HashMap<String, RenderedSubpixelClip>,
 ) -> (String, bool) {
     let w = (req.width.max(320) / 2) * 2;
     let h = (req.height.max(180) / 2) * 2;
@@ -1250,6 +1485,8 @@ pub fn compile_filter_complex_with_graphics(
     // SINGLE FULL-BLEED FAST PATH (zero overlay, zero yuva420p, Pre-Crop + Pure-YUV lutyuv!)
     let single_precrop = if visual_clips.len() == 1
         && visual_clips[0].kind == "video"
+        && !subpixel_map.contains_key(&visual_clips[0].id)
+        && !clip_has_active_ken_burns(visual_clips[0])
         && !visual_clips[0].keyframes.has_any_animation()
         && !visual_clips[0].chroma_key.enabled
         && visual_clips[0].transform.shake.abs() < 0.005
@@ -1478,7 +1715,9 @@ pub fn compile_filter_complex_with_graphics(
         current_v = "vbase0".to_string();
 
         let mut v1_fx_applied = false;
-        for (idx, clip) in visual_clips.iter().enumerate() {
+        let mut idx = 0usize;
+        while idx < visual_clips.len() {
+            let clip = visual_clips[idx];
             let clip_order = track_map
                 .get(clip.track_id.as_str())
                 .map(|t| t.order)
@@ -1500,6 +1739,257 @@ pub fn compile_filter_complex_with_graphics(
                 );
                 v1_fx_applied = true;
             }
+
+            // Same-Track Overlay Cross-Dissolve (`V2+` xfade without `V1` bleed-through):
+            // Detect consecutive adjacent/overlapping clips on the same overlay track (order > 0)
+            // connected by cross-dissolve / wipe / slide transitions and blend them via FFmpeg `xfade`
+            // BEFORE compositing onto `[current_v]`, keeping combined alpha == 1.0 across the cut!
+            if clip_order > 0 && matches!(clip.kind.as_str(), "image" | "video") {
+                let mut chain_end = idx + 1;
+                let mut seams: Vec<XfadeSeamInfo> = Vec::new();
+                while chain_end < visual_clips.len() {
+                    let prev_c = visual_clips[chain_end - 1];
+                    let next_c = visual_clips[chain_end];
+                    let prev_s = (sec_to_frame(prev_c.start_sec, fps) - range_start_f).clamp(0, total_frames);
+                    let prev_e = (sec_to_frame(prev_c.start_sec + prev_c.duration_sec, fps) - range_start_f).clamp(prev_s, total_frames);
+                    let next_s = (sec_to_frame(next_c.start_sec, fps) - range_start_f).clamp(0, total_frames);
+                    let next_e = (sec_to_frame(next_c.start_sec + next_c.duration_sec, fps) - range_start_f).clamp(next_s, total_frames);
+                    if let Some(seam) = compute_same_track_xfade_seam(prev_c, next_c, prev_s, prev_e, next_s, next_e, fps) {
+                        if clip_input_map.contains_key(&prev_c.id) && clip_input_map.contains_key(&next_c.id) {
+                            seams.push(seam);
+                            chain_end += 1;
+                            continue;
+                        }
+                    }
+                    break;
+                }
+
+                if chain_end > idx + 1 {
+                    let members = &visual_clips[idx..chain_end];
+                    let first_c = members[0];
+                    let last_c = members[members.len() - 1];
+                    let chain_start_f = (sec_to_frame(first_c.start_sec, fps) - range_start_f).clamp(0, total_frames);
+                    let chain_end_f = members
+                        .iter()
+                        .map(|c| (sec_to_frame(c.start_sec + c.duration_sec, fps) - range_start_f).clamp(chain_start_f, total_frames))
+                        .max()
+                        .unwrap_or(chain_start_f + 1);
+                    let chain_total_frames = (chain_end_f - chain_start_f).max(1);
+                    let chain_end_incl_f = (chain_end_f - 1).max(chain_start_f);
+                    let chain_dur = frame_to_sec(chain_total_frames, fps);
+
+                    let member_has_alpha = |mc: &ExportClip| -> bool {
+                        if let Some(sp) = subpixel_map.get(&mc.id) {
+                            return sp.has_alpha || mc.transform.opacity < 0.995;
+                        }
+                        let m_info = mc.media_id.as_ref().and_then(|id| registry.get(id));
+                        let src_a = mc.kind == "image"
+                            && m_info
+                                .map(|m| {
+                                    let pf = m.pix_fmt.as_deref().unwrap_or("").trim().to_lowercase();
+                                    if !pf.is_empty() {
+                                        pf.contains('a') || pf == "pal8"
+                                    } else {
+                                        let p = m.path.to_lowercase();
+                                        p.ends_with(".png") || p.ends_with(".webp")
+                                    }
+                                })
+                                .unwrap_or(false);
+                        src_a || mc.transform.opacity < 0.995 || mc.transform.rotation.abs() > 0.05
+                    };
+
+                    let xfade_needs_alpha = members.iter().any(|mc| member_has_alpha(mc));
+                    let xfade_pix = if xfade_needs_alpha { "yuva420p" } else { "yuv420p" };
+
+                    let mut member_pads: Vec<(String, i64)> = Vec::with_capacity(members.len());
+                    for (mi, mc) in members.iter().enumerate() {
+                        let m_in_idx = clip_input_map[&mc.id];
+                        let m_src_pad = next_video_pad(m_in_idx);
+                        let m_abs_s = sec_to_frame(mc.start_sec, fps);
+                        let m_abs_e = sec_to_frame(mc.start_sec + mc.duration_sec, fps);
+                        let m_seg_s = (m_abs_s - range_start_f).clamp(0, total_frames);
+                        let m_seg_e = (m_abs_e - range_start_f).clamp(m_seg_s, total_frames);
+                        let m_seg_frames = (m_seg_e - m_seg_s).max(1);
+                        let m_trim_f = (range_start_f - m_abs_s).max(0);
+                        let m_trim_in = frame_to_sec(m_trim_f, fps);
+                        let m_speed = mc.speed.clamp(0.25, 4.0);
+                        let m_src_dur = frame_to_sec(m_seg_frames, fps) * m_speed;
+                        let m_info = mc.media_id.as_ref().and_then(|id| registry.get(id));
+                        let m_src_fps = m_info.map(|m| if m.fps > 1.0 { m.fps } else { fps }).unwrap_or(fps);
+
+                        let head_pad = if mi > 0 { seams[mi - 1].next_head_pad_f } else { 0 };
+                        let tail_pad = if mi < seams.len() { seams[mi].prev_tail_pad_f } else { 0 };
+                        let padded_frames = m_seg_frames + head_pad + tail_pad;
+
+                        let mut mc_chain: Vec<String> = Vec::new();
+                        if let Some(sp) = subpixel_map.get(&mc.id) {
+                            let sp_end = m_trim_f + m_seg_frames;
+                            mc_chain.push(format!(
+                                "{m_src_pad}fps={fps_rat}:start_time=0,trim=start_frame={m_trim_f}:end_frame={sp_end},setpts=PTS-STARTPTS"
+                            ));
+                            for cf in build_fast_yuv_color_filters(&mc.color, None) {
+                                mc_chain.push(cf);
+                            }
+                            if sp.width != w || sp.height != h {
+                                mc_chain.push(format!("pad={w}:{h}:{}:{}:black", sp.dst_x.max(0), sp.dst_y.max(0)));
+                            }
+                            mc_chain.push(format!("setsar=1,format={xfade_pix}"));
+                            if xfade_needs_alpha && mc.transform.opacity < 0.995 {
+                                mc_chain.push(format!("lut=a='val*{:.4}'", mc.transform.opacity.clamp(0.0, 1.0)));
+                            }
+                            if head_pad > 0 || tail_pad > 0 {
+                                mc_chain.push(format!(
+                                    "tpad=start_mode=clone:start={head_pad}:stop_mode=clone:stop={tail_pad}"
+                                ));
+                            }
+                        } else if mc.kind == "image" {
+                            // Zero-seam infinite static image (1-frame pre-transform + tpad clone!)
+                            mc_chain.push(format!("{m_src_pad}trim=start_frame=0:end_frame=1,setpts=PTS-STARTPTS"));
+                            let is_identity = is_default_transform(&mc.transform)
+                                && m_info.map(|m| m.width == w && m.height == h).unwrap_or(false);
+                            for cf in build_fast_yuv_color_filters(&mc.color, None) {
+                                mc_chain.push(cf);
+                            }
+                            if !is_identity {
+                                if let Some(rc) = m_info.and_then(|m| compute_precrop_rect(m.width, m.height, w, h, &mc.transform)) {
+                                    mc_chain.push(format!("crop=w={}:h={}:x={}:y={}", rc.w, rc.h, rc.x, rc.y));
+                                    if rc.w != w || rc.h != h {
+                                        mc_chain.push(format!("scale={w}:{h}:flags=lanczos"));
+                                    }
+                                } else {
+                                    let ct = mc.transform.crop_top.clamp(0.0, 0.94);
+                                    let cb = mc.transform.crop_bottom.clamp(0.0, (0.95 - ct).max(0.0));
+                                    let cl = mc.transform.crop_left.clamp(0.0, 0.94);
+                                    let cr = mc.transform.crop_right.clamp(0.0, (0.95 - cl).max(0.0));
+                                    if ct + cb + cl + cr > 0.001 {
+                                        mc_chain.push(format!(
+                                            "crop=w=iw*{:.4}:h=ih*{:.4}:x=iw*{:.4}:y=ih*{:.4}",
+                                            (1.0 - cl - cr).max(0.05),
+                                            (1.0 - ct - cb).max(0.05),
+                                            cl,
+                                            ct
+                                        ));
+                                    }
+                                    mc_chain.push(format!(
+                                        "scale={w}:{h}:force_original_aspect_ratio=decrease:flags=lanczos,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:black"
+                                    ));
+                                }
+                            }
+                            mc_chain.push(format!("setsar=1,format={xfade_pix}"));
+                            if xfade_needs_alpha && mc.transform.opacity < 0.995 {
+                                mc_chain.push(format!("lut=a='val*{:.4}'", mc.transform.opacity.clamp(0.0, 1.0)));
+                            }
+                            mc_chain.push(format!(
+                                "tpad=stop_mode=clone:stop=-1,trim=start_frame=0:end_frame={padded_frames}"
+                            ));
+                        } else {
+                            let target_src_frame = sec_to_frame(mc.source_in_sec + m_trim_in * m_speed, m_src_fps).max(0);
+                            let inp_seek_f = inputs.get(m_in_idx).map(|i| i.seek_frame).unwrap_or(target_src_frame);
+                            let disc_f = (target_src_frame - inp_seek_f).max(0);
+                            if (m_speed - 1.0).abs() < 1e-4 && (m_src_fps - fps).abs() < 0.05 {
+                                mc_chain.push(format!(
+                                    "{m_src_pad}fps={fps_rat}:start_time=0,trim=start_frame={disc_f}:end_frame={},setpts=PTS-STARTPTS",
+                                    disc_f + m_seg_frames
+                                ));
+                            } else {
+                                mc_chain.push(format!(
+                                    "{m_src_pad}trim=start=0:duration={m_src_dur:.6},setpts=(PTS-STARTPTS)/{m_speed:.6},fps={fps_rat},trim=start_frame=0:end_frame={m_seg_frames},setpts=PTS-STARTPTS"
+                                ));
+                            }
+                            let is_identity = is_default_transform(&mc.transform)
+                                && m_info.map(|m| m.width == w && m.height == h).unwrap_or(false);
+                            for cf in build_fast_yuv_color_filters(&mc.color, None) {
+                                mc_chain.push(cf);
+                            }
+                            if !is_identity {
+                                if let Some(rc) = m_info.and_then(|m| compute_precrop_rect(m.width, m.height, w, h, &mc.transform)) {
+                                    mc_chain.push(format!("crop=w={}:h={}:x={}:y={}", rc.w, rc.h, rc.x, rc.y));
+                                    if rc.w != w || rc.h != h {
+                                        mc_chain.push(format!("scale={w}:{h}:flags=fast_bilinear"));
+                                    }
+                                } else {
+                                    mc_chain.push(format!(
+                                        "scale={w}:{h}:force_original_aspect_ratio=decrease:flags=fast_bilinear,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:black"
+                                    ));
+                                }
+                            }
+                            mc_chain.push(format!("setsar=1,format={xfade_pix}"));
+                            if xfade_needs_alpha && mc.transform.opacity < 0.995 {
+                                mc_chain.push(format!("lut=a='val*{:.4}'", mc.transform.opacity.clamp(0.0, 1.0)));
+                            }
+                            if head_pad > 0 || tail_pad > 0 {
+                                mc_chain.push(format!(
+                                    "tpad=start_mode=clone:start={head_pad}:stop_mode=clone:stop={tail_pad}"
+                                ));
+                            }
+                        }
+
+                        mc_chain.push(format!(
+                            "setpts=N/({fps_rat}*TB),fps={fps_rat},trim=start_frame=0:end_frame={padded_frames},setpts=PTS-STARTPTS"
+                        ));
+                        let m_pad = format!("vxf_{idx}_{mi}");
+                        lines.push(format!("{}[{m_pad}]", mc_chain.join(",")));
+                        member_pads.push((m_pad, padded_frames));
+                    }
+
+                    // Fold member clips sequentially via FFmpeg `xfade` (zero V1 bleed-through!)
+                    let mut cur_xf_pad = member_pads[0].0.clone();
+                    let mut accum_frames = member_pads[0].1;
+                    for (si, seam) in seams.iter().enumerate() {
+                        let (ref next_pad, next_frames) = member_pads[si + 1];
+                        let xf_dur_f = seam.xfade_frames.min(accum_frames - 1).min(next_frames - 1).max(1);
+                        let off_f = (accum_frames - xf_dur_f).max(0);
+                        let dur_s = frame_to_sec(xf_dur_f, fps);
+                        let off_s = frame_to_sec(off_f, fps);
+                        let out_pad = format!("vxfm_{idx}_{si}");
+                        lines.push(format!(
+                            "[{cur_xf_pad}][{next_pad}]xfade=transition={}:duration={dur_s:.6}:offset={off_s:.6}[{out_pad}]",
+                            seam.xfade_name
+                        ));
+                        cur_xf_pad = out_pad;
+                        accum_frames = off_f + next_frames;
+                    }
+
+                    // Outer transitions ONLY (first clip's transitionIn over V1, last clip's transitionOut to V1)
+                    let outer_in = first_c.transition_in.as_ref();
+                    let outer_out = last_c.transition_out.as_ref();
+                    let outer_needs_alpha = xfade_needs_alpha
+                        || outer_in
+                            .map(|t| !matches!(t.kind.as_str(), "dip-black" | "dip-white" | "flash-white"))
+                            .unwrap_or(false)
+                        || outer_out
+                            .map(|t| !matches!(t.kind.as_str(), "dip-black" | "dip-white" | "flash-white"))
+                            .unwrap_or(false);
+
+                    let mut post_xf = vec![format!(
+                        "[{cur_xf_pad}]trim=start_frame=0:end_frame={chain_total_frames},setpts=N/({fps_rat}*TB)"
+                    )];
+                    if outer_needs_alpha && !xfade_needs_alpha {
+                        post_xf.push("format=yuva420p".to_string());
+                    }
+                    let mut fake_outer = first_c.clone();
+                    fake_outer.transition_in = outer_in.cloned();
+                    fake_outer.transition_out = outer_out.cloned();
+                    append_non_zoom_transitions(&mut post_xf, &fake_outer, chain_dur, outer_needs_alpha);
+                    post_xf.push(format!("setpts=(N+{chain_start_f})/({fps_rat}*TB)[vc_xf{idx}]"));
+                    lines.push(post_xf.join(","));
+
+                    let ov_fmt = if outer_needs_alpha { "auto" } else { "yuv420" };
+                    let next_v = format!("vbase{}", v_stage + 1);
+                    v_stage += 1;
+                    lines.push(format!(
+                        "[{current_v}][vc_xf{idx}]overlay=x=0:y=0:format={ov_fmt}:eval=init:enable='between(n,{chain_start_f},{chain_end_incl_f})':eof_action=pass[{next_v}]"
+                    ));
+                    current_v = next_v;
+                    idx = chain_end;
+                    continue;
+                }
+            }
+
+            let cur_idx = idx;
+            idx += 1;
+            let idx = cur_idx;
+
             let Some(&in_idx) = clip_input_map.get(&clip.id) else {
                 continue;
             };
@@ -1528,6 +2018,51 @@ pub fn compile_filter_complex_with_graphics(
                 .map(|i| i.seek_frame)
                 .unwrap_or(target_src_frame);
             let discard_frames = (target_src_frame - inp_seek_frame).max(0);
+
+            // Fast Path 0: Pre-rendered true floating-point sub-pixel motion clip (Ken Burns / smooth slow zoom)!
+            if let Some(sp) = subpixel_map.get(&clip.id) {
+                let sp_end_f = clip_trim_frames + seg_frames;
+                let sp_needs_alpha = sp.has_alpha
+                    || clip.transform.opacity < 0.995
+                    || (clip.transition_in.is_some()
+                        && !matches!(
+                            clip.transition_in.as_ref().map(|t| t.kind.as_str()),
+                            Some("dip-black" | "dip-white" | "flash-white")
+                        )
+                        && visual_clips.len() > 1)
+                    || (clip.transition_out.is_some()
+                        && !matches!(
+                            clip.transition_out.as_ref().map(|t| t.kind.as_str()),
+                            Some("dip-black" | "dip-white" | "flash-white")
+                        )
+                        && visual_clips.len() > 1);
+
+                let mut sp_chain = vec![format!(
+                    "{src_pad}fps={fps_rat}:start_time=0,trim=start_frame={clip_trim_frames}:end_frame={sp_end_f},setpts=N/({fps_rat}*TB)"
+                )];
+                for cf in build_fast_yuv_color_filters(&clip.color, None) {
+                    sp_chain.push(cf);
+                }
+                if sp_needs_alpha {
+                    sp_chain.push("format=yuva420p".to_string());
+                    if clip.transform.opacity < 0.995 {
+                        sp_chain.push(format!("lut=a='val*{:.4}'", clip.transform.opacity.clamp(0.0, 1.0)));
+                    }
+                }
+                append_non_zoom_transitions(&mut sp_chain, clip, seg_dur, sp_needs_alpha);
+                sp_chain.push(format!("setpts=(N+{seg_start_f})/({fps_rat}*TB)[vc{idx}]"));
+                lines.push(sp_chain.join(","));
+
+                let ov_fmt = if sp_needs_alpha { "auto" } else { "yuv420" };
+                let next_v = format!("vbase{}", v_stage + 1);
+                v_stage += 1;
+                lines.push(format!(
+                    "[{current_v}][vc{idx}]overlay=x={}:y={}:format={ov_fmt}:eval=init:enable='between(n,{seg_start_f},{seg_end_incl_f})':eof_action=pass[{next_v}]",
+                    sp.dst_x, sp.dst_y
+                ));
+                current_v = next_v;
+                continue;
+            }
 
             let local_t_var = if clip_trim_in > 1e-4 {
                 format!("(t+{clip_trim_in:.4})")
@@ -1564,8 +2099,32 @@ pub fn compile_filter_complex_with_graphics(
                 Vec::new()
             };
 
+            // Fallback Ken Burns keyframes when compile_filter_complex is called directly without subpixel prepass
+            let kb_scale_kfs: Vec<ExportKeyframe> = if let Some(ref kb) = clip.ken_burns {
+                if kb.is_active() && clip.keyframes.scale.is_empty() && auto_pop_kfs.is_empty() {
+                    vec![
+                        ExportKeyframe {
+                            time_offset_sec: 0.0,
+                            value: (clip.transform.scale * kb.start_scale).max(0.05),
+                            easing: "linear".into(),
+                        },
+                        ExportKeyframe {
+                            time_offset_sec: clip.duration_sec.max(0.05),
+                            value: (clip.transform.scale * kb.end_scale).max(0.05),
+                            easing: kb.easing.clone(),
+                        },
+                    ]
+                } else {
+                    Vec::new()
+                }
+            } else {
+                Vec::new()
+            };
+
             let scale_kf_slice: &[ExportKeyframe] = if !auto_pop_kfs.is_empty() {
                 &auto_pop_kfs
+            } else if !kb_scale_kfs.is_empty() {
+                &kb_scale_kfs
             } else {
                 &clip.keyframes.scale
             };
@@ -1648,6 +2207,11 @@ pub fn compile_filter_complex_with_graphics(
                     && clip.transition_in.as_ref().map(|t| t.kind.as_str()) != Some("dip-black")
                     && clip.transition_in.as_ref().map(|t| t.kind.as_str()) != Some("dip-white")
                     && clip.transition_in.as_ref().map(|t| t.kind.as_str()) != Some("flash-white")
+                    && visual_clips.len() > 1)
+                || (clip.transition_out.is_some()
+                    && clip.transition_out.as_ref().map(|t| t.kind.as_str()) != Some("dip-black")
+                    && clip.transition_out.as_ref().map(|t| t.kind.as_str()) != Some("dip-white")
+                    && clip.transition_out.as_ref().map(|t| t.kind.as_str()) != Some("flash-white")
                     && visual_clips.len() > 1);
 
             let is_custom_blend = matches!(
@@ -1956,7 +2520,7 @@ pub fn compile_filter_complex_with_graphics(
 
                 // Short animated pop-in segment (~17 frames)
                 lines.push(format!(
-                    "[vpop_a{idx}]loop=loop=-1:size=1:start=0,fps={fps:.3},trim=duration={pop_plateau_dur:.4},setpts=PTS-STARTPTS,scale=w='max(16,trunc({bfw}*({sc_e})/2)*2)':h='max(16,trunc({bfh}*({sc_e})/2)*2)':eval=frame:flags=fast_bilinear,setpts=PTS+{clip_start_in_range:.4}/TB[vc_pa{idx}]"
+                    "[vpop_a{idx}]tpad=stop_mode=clone:stop=-1,fps={fps_rat},trim=duration={pop_plateau_dur:.4},setpts=PTS-STARTPTS,scale=w='max(16,trunc({bfw}*({sc_e})/2)*2)':h='max(16,trunc({bfh}*({sc_e})/2)*2)':eval=frame:flags=fast_bilinear,setpts=PTS+{clip_start_in_range:.4}/TB[vc_pa{idx}]"
                 ));
                 let pop_ox = make_shake_expr(&center_x_expr, &overlay_t_var, false);
                 let pop_oy = make_shake_expr(&center_y_expr, &overlay_t_var, true);
@@ -1966,7 +2530,7 @@ pub fn compile_filter_complex_with_graphics(
                     "[{current_v}][vc_pa{idx}]overlay=x='{pop_ox}':y='{pop_oy}':format={ov_fmt}:enable='between(t,{clip_start_in_range:.4},{split_t:.4})':eof_action=pass[{mid_v}]"
                 ));
 
-                // Long static plateau segment (1-frame static scale BEFORE loop -> ~0 CPU!)
+                // Long static plateau segment (1-frame static scale BEFORE infinite tpad clone -> ~0 CPU, zero 5s seam!)
                 let hold_w = (((bfw as f64 * scale_final_val.clamp(0.1, 4.0)).round() as u32).max(16) / 2) * 2;
                 let hold_h = (((bfh as f64 * scale_final_val.clamp(0.1, 4.0)).round() as u32).max(16) / 2) * 2;
                 let need_hold_scale = hold_w != bfw || hold_h != bfh || rendered_gfx.is_none()
@@ -1977,7 +2541,7 @@ pub fn compile_filter_complex_with_graphics(
                     String::new()
                 };
                 lines.push(format!(
-                    "[vpop_b{idx}]{hold_scale_step}loop=loop=-1:size=1:start=0,fps={fps:.3},trim=duration={hold_dur:.4},setpts=PTS+{split_t:.4}/TB[vc_pb{idx}]"
+                    "[vpop_b{idx}]{hold_scale_step}tpad=stop_mode=clone:stop=-1,fps={fps_rat},trim=duration={hold_dur:.4},setpts=PTS+{split_t:.4}/TB[vc_pb{idx}]"
                 ));
                 let hold_ox = make_shake_expr(&center_x_expr, &overlay_t_var, false);
                 let hold_oy = make_shake_expr(&center_y_expr, &overlay_t_var, true);
@@ -1992,7 +2556,8 @@ pub fn compile_filter_complex_with_graphics(
             }
 
             // Static-Image / Cached-Graphic 1-Frame Pre-Transform Optimization:
-            // Run crop, color, scale, alpha, and static rotate on 1 frame BEFORE `loop` (10x-60x faster!).
+            // Run crop, color, scale, pixel-format convert, and static rotate on 1 frame BEFORE infinite `tpad=stop_mode=clone`
+            // (30x faster than -loop 1 PNG re-decode AND completely eliminates any 5.0s static loop seam!).
             let pre_loop_static = is_static_source
                 && scale_kf.is_none()
                 && rot_kf.is_none()
@@ -2005,7 +2570,7 @@ pub fn compile_filter_complex_with_graphics(
                     chain.push(format!("{src_pad}trim=start_frame=0:end_frame=1,setpts=PTS-STARTPTS"));
                 } else {
                     chain.push(format!(
-                        "{src_pad}loop=loop=-1:size=1:start=0,fps={fps_rat},trim=start_frame=0:end_frame={seg_frames},setpts=N/({fps_rat}*TB)"
+                        "{src_pad}trim=start_frame=0:end_frame=1,tpad=stop_mode=clone:stop=-1,trim=start_frame=0:end_frame={seg_frames},setpts=N/({fps_rat}*TB)"
                     ));
                 }
             } else if (speed - 1.0).abs() < 1e-4 && (src_fps - fps).abs() < 0.05 {
@@ -2081,13 +2646,38 @@ pub fn compile_filter_complex_with_graphics(
                 None
             };
 
+            let is_identity_fullframe = !has_vp_mask
+                && clip.kind != "graphic"
+                && scale_kf.is_none()
+                && x_kf.is_none()
+                && y_kf.is_none()
+                && rot_kf.is_none()
+                && !clip_has_active_ken_burns(clip)
+                && is_default_transform(&eff_transform)
+                && !clip.chroma_key.enabled
+                && !has_mask
+                && !has_zoom_trans
+                && info.map(|m| m.width == w && m.height == h).unwrap_or(false);
+
             let (ox_expr, oy_expr);
             let (ox_local_expr, oy_local_expr);
             let mut work_dims: Option<(u32, u32)> = None;
             let mut base_fit_dims: (u32, u32) = (w, h);
             let mut panel_mask_handled = false;
 
-            if let Some(rg) = rendered_gfx {
+            if is_identity_fullframe {
+                // Identity-Transform Fast-Path (Item #4):
+                // Resolution matches sequence exactly (`w x h`) with identity transform (scale=1, x=0, y=0, no crop/rot/keyframes).
+                // Skip ALL CPU scaling & coordinate expression evaluation!
+                for cf in build_fast_yuv_color_filters(&clip.color, None) {
+                    chain.push(cf);
+                }
+                work_dims = Some((w, h));
+                ox_expr = "0".to_string();
+                oy_expr = "0".to_string();
+                ox_local_expr = "0".to_string();
+                oy_local_expr = "0".to_string();
+            } else if let Some(rg) = rendered_gfx {
                 // Native 2x-supersampled cached graphic positioned at its compact bounding box (supports x/y keyframes!)
                 base_fit_dims = (rg.width, rg.height);
                 work_dims = Some((rg.width, rg.height));
@@ -2325,10 +2915,14 @@ pub fn compile_filter_complex_with_graphics(
                 }
             }
 
-            // Now expand pre-transformed static image/graphic (1 frame -> seg_frames @ fps) AFTER heavy static FX!
+            // Expand pre-transformed static image/graphic (1 frame -> seg_frames @ fps) infinitely via `tpad=stop_mode=clone`!
+            // Converting format ONCE before `tpad` avoids 720 redundant rgb24->yuv420p conversions on 12s@60fps stills.
             if pre_loop_static {
+                if !needs_alpha {
+                    chain.push("format=yuv420p".to_string());
+                }
                 chain.push(format!(
-                    "loop=loop=-1:size=1:start=0,fps={fps_rat},trim=start_frame=0:end_frame={seg_frames},setpts=N/({fps_rat}*TB)"
+                    "tpad=stop_mode=clone:stop=-1,trim=start_frame=0:end_frame={seg_frames},setpts=N/({fps_rat}*TB)"
                 ));
             }
 
@@ -2532,10 +3126,14 @@ pub fn compile_filter_complex_with_graphics(
                 "drawbox=x={safe_x}:y={top_h}:w={safe_w}:h={safe_h}:color=0x22D3EE@0.75:t=2"
             ));
         } else {
+            // 16:9 / Landscape YouTube Safe-Zone Guide:
+            // 5% Action Safe (cyan), 10% Title Safe (coral), + bottom 90px (@1080p) YouTube player scrubber danger band (red)!
             let ax = (w as f64 * 0.05).round() as u32;
             let ay = (h as f64 * 0.05).round() as u32;
             let tx = (w as f64 * 0.10).round() as u32;
             let ty = (h as f64 * 0.10).round() as u32;
+            let yt_scrub_h = ((h as f64 * 90.0 / 1080.0).round() as u32).max(2);
+            let yt_scrub_y = h.saturating_sub(yt_scrub_h);
             text_filters.push(format!(
                 "drawbox=x={ax}:y={ay}:w={}:h={}:color=0x22D3EE@0.65:t=2",
                 w.saturating_sub(ax * 2),
@@ -2545,6 +3143,12 @@ pub fn compile_filter_complex_with_graphics(
                 "drawbox=x={tx}:y={ty}:w={}:h={}:color=0xFF5436@0.65:t=2",
                 w.saturating_sub(tx * 2),
                 h.saturating_sub(ty * 2)
+            ));
+            text_filters.push(format!(
+                "drawbox=x=0:y={yt_scrub_y}:w={w}:h={yt_scrub_h}:color=0xEF4444@0.26:t=fill"
+            ));
+            text_filters.push(format!(
+                "drawbox=x=0:y={yt_scrub_y}:w={w}:h=2:color=0xEF4444@0.85:t=fill"
             ));
         }
     }
@@ -2758,12 +3362,27 @@ fn compile_audio_filter_lines(
 
         // Audio Sweetening (only emitted when enabled -> 0% cost otherwise)
         let fx = &clip.audio_fx;
+        if fx.de_click {
+            achain.push("adeclick".to_string());
+        }
         if fx.highpass_hz > 10.0 {
             achain.push(format!("highpass=f={:.0}", fx.highpass_hz.clamp(20.0, 400.0)));
         }
         if fx.denoise > 0.02 {
             let nf = -40.0 + (1.0 - fx.denoise.clamp(0.0, 1.0)) * 20.0;
             achain.push(format!("afftdn=nf={nf:.1}"));
+        }
+        if fx.room_debox_db.abs() > 0.1 {
+            achain.push(format!(
+                "equalizer=f=380:t=q:w=1.4:g={:.1}",
+                fx.room_debox_db.clamp(-12.0, 12.0)
+            ));
+        }
+        if fx.presence_db.abs() > 0.1 {
+            achain.push(format!(
+                "equalizer=f=3600:t=q:w=1.1:g={:.1}",
+                fx.presence_db.clamp(-12.0, 12.0)
+            ));
         }
         if fx.eq_low_db.abs() > 0.1 {
             achain.push(format!("equalizer=f=110:t=h:w=180:g={:.1}", fx.eq_low_db.clamp(-12.0, 12.0)));
@@ -3169,19 +3788,80 @@ pub async fn run_export_with_handle(
     .max(range_start_f + 1);
     let expected_frames = (range_end_f - range_start_f).max(1);
 
-    let res = match req.mode.as_str() {
-        "lossless" => run_lossless_export(app.clone(), bins, req.clone(), registry, controller).await,
-        _ => run_parallel_turbo_export(app.clone(), bins, req.clone(), registry, controller).await,
+    // Atomic Replacement (Item #4): always render into a sibling temporary file in the destination directory
+    // and only replace `req.output_path` on exit code 0 + passing CFR frame-count verification!
+    let final_out = PathBuf::from(&req.output_path);
+    if let Some(parent) = final_out.parent() {
+        if !parent.as_os_str().is_empty() {
+            tokio::fs::create_dir_all(parent).await?;
+        }
+    }
+    let stem = final_out
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("vektor_out");
+    let ext = final_out
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("mp4");
+    let temp_out = final_out.with_file_name(format!(
+        "{stem}.vektor_tmp_{}.{ext}",
+        uuid::Uuid::new_v4()
+    ));
+
+    let mut staged_req = req.clone();
+    staged_req.output_path = temp_out.to_string_lossy().to_string();
+
+    let subpixel_map = if req.mode == "lossless" {
+        Arc::new(HashMap::new())
+    } else {
+        emit_export(
+            app.as_ref(),
+            "running",
+            0.02,
+            0.0,
+            "subpixel-prep",
+            None,
+            &req.output_path,
+            &req.codec,
+            None,
+        );
+        match prepare_subpixel_clips(bins, &req, registry).await {
+            Ok(m) => Arc::new(m),
+            Err(e) => {
+                let _ = tokio::fs::remove_file(&temp_out).await;
+                return Err(e);
+            }
+        }
     };
 
-    res?;
+    let res = match req.mode.as_str() {
+        "lossless" => {
+            run_lossless_export(app.clone(), bins, staged_req, registry, controller).await
+        }
+        _ => {
+            run_parallel_turbo_export(
+                app.clone(),
+                bins,
+                staged_req,
+                registry,
+                controller,
+                subpixel_map,
+            )
+            .await
+        }
+    };
 
-    // Strict frame-count assertion (Phase 1.1): fail loud with exact frame delta if mismatched!
+    if let Err(e) = res {
+        let _ = tokio::fs::remove_file(&temp_out).await;
+        return Err(e);
+    }
+
+    // Strict frame-count assertion (Phase 1.1): verify temp file BEFORE atomic promotion!
     if req.mode != "lossless" {
-        if let Some(actual_frames) =
-            probe_video_frame_count(&bins.ffprobe, Path::new(&req.output_path)).await
-        {
+        if let Some(actual_frames) = probe_video_frame_count(&bins.ffprobe, &temp_out).await {
             if actual_frames != expected_frames {
+                let _ = tokio::fs::remove_file(&temp_out).await;
                 let delta = actual_frames - expected_frames;
                 let msg = format!(
                     "CFR frame count assertion failed: expected {expected_frames} frames, got {actual_frames} frames (delta = {delta:+})"
@@ -3202,6 +3882,30 @@ pub async fn run_export_with_handle(
         }
     }
 
+    // Atomic replacement over final output path (remove existing target first on Windows for reliable rename)
+    if final_out.exists() {
+        let _ = tokio::fs::remove_file(&final_out).await;
+    }
+    if let Err(rename_err) = tokio::fs::rename(&temp_out, &final_out).await {
+        // Cross-device fallback
+        tokio::fs::copy(&temp_out, &final_out).await.map_err(|_| {
+            let _ = std::fs::remove_file(&temp_out);
+            rename_err
+        })?;
+        let _ = tokio::fs::remove_file(&temp_out).await;
+    }
+
+    emit_export(
+        app.as_ref(),
+        "done",
+        1.0,
+        0.0,
+        "done",
+        Some(0.0),
+        &req.output_path,
+        &req.codec,
+        None,
+    );
     Ok(())
 }
 
@@ -3577,6 +4281,11 @@ fn plan_parallel_chunks_with_keyframes(
         islands.push((cs, ce));
     }
 
+    let protected_xfades = collect_protected_xfade_windows(req, fps);
+    let is_in_xfade = |f: i64| -> bool {
+        protected_xfades.iter().any(|&(s, e)| f >= s && f <= e)
+    };
+
     let min_margin_f = sec_to_frame(1.2, fps).max(15);
     let mut subdivided: Vec<(i64, i64)> = Vec::new();
     for (cs_f, ce_f) in islands {
@@ -3602,7 +4311,7 @@ fn plan_parallel_chunks_with_keyframes(
                         sec_to_frame(c.start_sec + c.duration_sec, fps),
                     ]
                 })
-                .filter(|&f| f > cs_f + min_margin_f && f < ce_f - min_margin_f)
+                .filter(|&f| f > cs_f + min_margin_f && f < ce_f - min_margin_f && !is_in_xfade(f))
                 .collect();
             edges.sort_unstable();
             edges.dedup();
@@ -3611,13 +4320,17 @@ fn plan_parallel_chunks_with_keyframes(
             for k in 1..target_chunks {
                 let ideal_f = cs_f + step_f * k as i64;
                 let max_snap_f = sec_to_frame(1.6, fps);
-                let best_f = edges
+                let mut best_f = edges
                     .iter()
                     .copied()
                     .filter(|&e| e > cur_f + min_margin_f && e < ce_f - min_margin_f && (e - ideal_f).abs() <= max_snap_f)
                     .min_by_key(|&e| (e - ideal_f).abs())
                     .unwrap_or(ideal_f);
-                if best_f > cur_f + min_margin_f && ce_f - best_f > min_margin_f {
+                // Never split inside an active same-track V2+ xfade transition window
+                if let Some(&(_, xe)) = protected_xfades.iter().find(|&&(s, e)| best_f >= s && best_f <= e) {
+                    best_f = xe + 2;
+                }
+                if best_f > cur_f + min_margin_f && ce_f - best_f > min_margin_f && !is_in_xfade(best_f) {
                     subdivided.push((cur_f, best_f));
                     cur_f = best_f;
                 }
@@ -3694,13 +4407,23 @@ async fn run_parallel_turbo_export(
     req: ExportRequest,
     registry: &HashMap<String, MediaInfo>,
     controller: Arc<ExportController>,
+    subpixel_map: Arc<HashMap<String, RenderedSubpixelClip>>,
 ) -> VektorResult<()> {
     let keyframe_index = Arc::new(collect_project_keyframes(&bins.ffprobe, &req, registry).await);
     let allow_copy = req.mode == "smart";
     let chunks = plan_parallel_chunks_with_keyframes(&req, registry, allow_copy, &keyframe_index);
 
     if chunks.len() <= 1 && !chunks.first().map(|c| c.is_clean_copy).unwrap_or(false) {
-        return run_encoded_export(app, bins, req, registry, controller, keyframe_index).await;
+        return run_encoded_export(
+            app,
+            bins,
+            req,
+            registry,
+            controller,
+            keyframe_index,
+            subpixel_map,
+        )
+        .await;
     }
 
     let tmp_dir = std::env::temp_dir().join(format!("vektor_turbo_{}", uuid::Uuid::new_v4()));
@@ -3745,6 +4468,7 @@ async fn run_parallel_turbo_export(
         let ctrl_c = controller.clone();
         let app_c = app.clone();
         let kf_c = keyframe_index.clone();
+        let sp_c = subpixel_map.clone();
         let seg_out = tmp_dir.join(format!("vseg_{idx:04}.mp4"));
         let seg_out_ret = seg_out.clone();
 
@@ -3829,6 +4553,7 @@ async fn run_parallel_turbo_export(
                     false,
                     false,
                     &kf_c,
+                    &sp_c,
                 )
                 .await?;
             }
@@ -3875,7 +4600,7 @@ async fn run_parallel_turbo_export(
             emit_export(app.as_ref(), "cancelled", 0.0, 0.0, "0x", None, &req.output_path, use_codec, None);
             return Err(err);
         }
-        return run_encoded_export(app, bins, req, registry, controller, keyframe_index).await;
+        return run_encoded_export(app, bins, req, registry, controller, keyframe_index, subpixel_map).await;
     }
 
     let list_path = tmp_dir.join("vconcat.txt");
@@ -3914,10 +4639,10 @@ async fn run_parallel_turbo_export(
     if mux_ok {
         emit_export(
             app.as_ref(),
-            "done",
-            1.0,
+            "running",
+            0.98,
             0.0,
-            "turbo",
+            "turbo-mux",
             Some(0.0),
             &req.output_path,
             use_codec,
@@ -3925,7 +4650,7 @@ async fn run_parallel_turbo_export(
         );
         Ok(())
     } else {
-        run_encoded_export(app, bins, req, registry, controller, keyframe_index).await
+        run_encoded_export(app, bins, req, registry, controller, keyframe_index, subpixel_map).await
     }
 }
 
@@ -4253,6 +4978,7 @@ async fn run_encoded_export(
     registry: &HashMap<String, MediaInfo>,
     controller: Arc<ExportController>,
     keyframe_index: Arc<KeyframeIndex>,
+    subpixel_map: Arc<HashMap<String, RenderedSubpixelClip>>,
 ) -> VektorResult<()> {
     let use_codec = match req.codec.as_str() {
         "hevc_amf" if bins.capabilities.hevc_amf => "hevc_amf",
@@ -4260,9 +4986,11 @@ async fn run_encoded_export(
         _ => "libx264",
     };
 
-    // For passthrough (`-c:a copy`) or 2-pass EBU R128 `loudnorm`, render video and audio cleanly in parallel and mux `-c copy`!
-    let need_separate_audio =
-        req.audio_mode == "loudnorm" || plan_audio_passthrough(&req, registry).is_some();
+    // For passthrough (`-c:a copy`), 2-pass EBU R128 `loudnorm`, or sub-pixel pre-pass clips (which are video-only),
+    // render video and audio cleanly in parallel and mux `-c copy`!
+    let need_separate_audio = req.audio_mode == "loudnorm"
+        || plan_audio_passthrough(&req, registry).is_some()
+        || !subpixel_map.is_empty();
 
     let final_res = if need_separate_audio {
         let tmp_dir = std::env::temp_dir().join(format!("vektor_single_{}", uuid::Uuid::new_v4()));
@@ -4290,6 +5018,7 @@ async fn run_encoded_export(
             true,
             false,
             &keyframe_index,
+            &subpixel_map,
         )
         .await;
 
@@ -4327,12 +5056,13 @@ async fn run_encoded_export(
             true,
             true,
             &keyframe_index,
+            &subpixel_map,
         )
         .await
     };
 
     match &final_res {
-        Ok(()) => emit_export(app.as_ref(), "done", 1.0, 0.0, "done", Some(0.0), &req.output_path, use_codec, None),
+        Ok(()) => {}
         Err(VektorError::ExportCancelled) => emit_export(app.as_ref(), "cancelled", 0.0, 0.0, "0x", None, &req.output_path, use_codec, None),
         Err(e) => emit_export(app.as_ref(), "error", 0.0, 0.0, "0x", None, &req.output_path, use_codec, Some(e.to_string())),
     }
@@ -4350,6 +5080,7 @@ async fn render_encoded_file(
     emit_progress: bool,
     include_audio: bool,
     keyframe_index: &KeyframeIndex,
+    subpixel_map: &HashMap<String, RenderedSubpixelClip>,
 ) -> VektorResult<()> {
     let graphics_map = prepare_graphic_clips(req)?;
     let input_mode = if include_audio {
@@ -4357,12 +5088,13 @@ async fn render_encoded_file(
     } else {
         InputMode::VideoOnly
     };
-    let (inputs, clip_input_map) = prepare_clip_inputs_with_keyframes(
+    let (inputs, clip_input_map) = prepare_clip_inputs_full(
         req,
         registry,
         bins.capabilities.d3d11va,
         input_mode,
         &graphics_map,
+        subpixel_map,
         keyframe_index,
     );
 
@@ -4392,7 +5124,7 @@ async fn render_encoded_file(
         ass_temp_path = Some(p);
     }
 
-    let (graph, has_audio) = compile_filter_complex_with_graphics(
+    let (graph, has_audio) = compile_filter_complex_full(
         req,
         &inputs,
         &clip_input_map,
@@ -4400,6 +5132,7 @@ async fn render_encoded_file(
         include_audio,
         ass_temp_path.as_deref(),
         &graphics_map,
+        subpixel_map,
     );
     let script_path =
         std::env::temp_dir().join(format!("vektor_graph_{}.txt", uuid::Uuid::new_v4()));
@@ -4494,9 +5227,13 @@ async fn spawn_export_ffmpeg(
 
     let dec_threads = if video_only_chunk { "2" } else { "3" };
     for inp in inputs {
-        if inp.use_hwaccel {
+        if inp.is_image {
+            if let Some(ref img_fps) = inp.image_fps {
+                cmd.args(["-framerate", img_fps]);
+            }
+        } else if inp.use_hwaccel {
             cmd.args(["-hwaccel", "d3d11va"]);
-        } else if !inp.is_image {
+        } else {
             cmd.args(["-threads", dec_threads]);
         }
         if !inp.is_image && inp.seek_sec > 0.001 {
@@ -4745,6 +5482,17 @@ fn emit_export(
                 error,
             },
         );
+    } else if std::env::var_os("VEKTOR_CLI_PROGRESS").is_some() {
+        let payload = serde_json::json!({
+            "status": status,
+            "progressPct": ((progress * 1000.0).round() / 10.0).clamp(0.0, 100.0),
+            "fps": (fps * 10.0).round() / 10.0,
+            "speed": speed,
+            "etaSec": eta_sec.map(|e| (e * 10.0).round() / 10.0),
+            "modeUsed": mode_used,
+            "error": error,
+        });
+        println!("VEKTOR_PROGRESS {payload}");
     }
 }
 
@@ -4874,9 +5622,10 @@ mod tests {
                     transform: tr,
                     color,
                     keyframes: ExportKeyframes::default(),
+                    ken_burns: None,
                     chroma_key: ExportChromaKey::default(),
                     mask: Default::default(),
-                    audio_fx: ExportAudioFx { denoise: 0.5, highpass_hz: 80.0, eq_low_db: 2.0, eq_mid_db: 0.0, eq_high_db: 3.0, normalize: false },
+                    audio_fx: ExportAudioFx { denoise: 0.5, highpass_hz: 80.0, eq_low_db: 2.0, eq_mid_db: 0.0, eq_high_db: 3.0, normalize: false, ..Default::default() },
                     transition_in: None,
                     transition_out: None,
                     text: None,
@@ -4900,6 +5649,7 @@ mod tests {
                     transform: ExportTransform::default(),
                     color: ExportColorGrade::default(),
                     keyframes: ExportKeyframes::default(),
+                    ken_burns: None,
                     chroma_key: ExportChromaKey::default(),
                     mask: Default::default(),
                     audio_fx: ExportAudioFx::default(),
@@ -5026,6 +5776,7 @@ mod tests {
                 transform: ExportTransform { scale: 1.99, y: 0.45, ..Default::default() },
                 color: ExportColorGrade::default(),
                 keyframes: ExportKeyframes::default(),
+                ken_burns: None,
                 chroma_key: ExportChromaKey::default(),
                 mask,
                 audio_fx: ExportAudioFx::default(),
@@ -5288,6 +6039,7 @@ mod tests {
                         ],
                         ..Default::default()
                     },
+                    ken_burns: None,
                     chroma_key: Default::default(),
                     mask: Default::default(),
                     audio_fx: Default::default(),
@@ -5314,6 +6066,7 @@ mod tests {
                     transform: game_tr,
                     color: ExportColorGrade::default(),
                     keyframes: Default::default(),
+                    ken_burns: None,
                     chroma_key: Default::default(),
                     mask: Default::default(),
                     audio_fx: Default::default(),
@@ -5340,6 +6093,7 @@ mod tests {
                     transform: Default::default(),
                     color: Default::default(),
                     keyframes: Default::default(),
+                    ken_burns: None,
                     chroma_key: Default::default(),
                     mask: Default::default(),
                     audio_fx: Default::default(),
@@ -5366,6 +6120,7 @@ mod tests {
                     transform: Default::default(),
                     color: Default::default(),
                     keyframes: Default::default(),
+                    ken_burns: None,
                     chroma_key: Default::default(),
                     mask: Default::default(),
                     audio_fx: Default::default(),
@@ -5514,6 +6269,7 @@ mod tests {
                     transform: ExportTransform { scale: 1.08, ..Default::default() },
                     color: Default::default(),
                     keyframes: Default::default(),
+                    ken_burns: None,
                     chroma_key: Default::default(),
                     mask: Default::default(),
                     audio_fx: Default::default(),
@@ -5540,6 +6296,7 @@ mod tests {
                     transform: Default::default(),
                     color: Default::default(),
                     keyframes: Default::default(),
+                    ken_burns: None,
                     chroma_key: Default::default(),
                     mask: Default::default(),
                     audio_fx: Default::default(),
@@ -5573,6 +6330,7 @@ mod tests {
                     transform: Default::default(),
                     color: Default::default(),
                     keyframes: Default::default(),
+                    ken_burns: None,
                     chroma_key: Default::default(),
                     mask: Default::default(),
                     audio_fx: Default::default(),
@@ -5598,5 +6356,222 @@ mod tests {
         let hud_pos = graph.find("[vc1]").expect("V2 HUD overlay missing");
         assert!(fx_pos < hud_pos, "V1 FX must execute BEFORE V2 HUD compositing for strict layer isolation!");
         assert!(graph.contains("setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709"));
+    }
+
+    #[test]
+    fn compiles_zero_seam_12s_still_identity_fastpath_v2_xfade_and_16_9_youtube_safe_zone() {
+        use crate::export::types::ExportTransition;
+
+        let make_img = |id: &str, path: &str| MediaInfo {
+            id: id.into(),
+            content_hash: id.into(),
+            path: path.into(),
+            name: format!("{id}.png"),
+            media_type: "image".into(),
+            duration_sec: 5.0,
+            width: 1920,
+            height: 1080,
+            fps: 60.0,
+            video_codec: Some("png".into()),
+            pix_fmt: Some("rgb24".into()),
+            bit_depth: 8,
+            bitrate_bps: 0,
+            file_size_bytes: 500_000,
+            audio_codec: None,
+            audio_channels: 0,
+            sample_rate: 0,
+            has_video: true,
+            has_audio: false,
+            needs_proxy: false,
+            is_av1: false,
+            is_4k: false,
+            proxy_status: "none".into(),
+            proxy_progress: 0.0,
+            proxy_path: None,
+            peaks_file: None,
+            sprite_file: None,
+            sprite_meta: None,
+        };
+
+        let mut reg = HashMap::new();
+        reg.insert("bg".into(), make_img("bg", "C:/clips/v1_bg.png"));
+        reg.insert("p1".into(), make_img("p1", "C:/clips/plate1.png"));
+        reg.insert("p2".into(), make_img("p2", "C:/clips/plate2.png"));
+
+        // 1. 12.0s static still with identity fast-path + 16:9 YouTube safe-zone burn-in
+        let req_still = ExportRequest {
+            output_path: "C:/out_still12.mp4".into(),
+            mode: "full".into(),
+            width: 1920,
+            height: 1080,
+            fps: 60.0,
+            codec: "h264_amf".into(),
+            quality_qp: 20,
+            audio_bitrate_kbps: 256,
+            total_duration_sec: 12.0,
+            range_start_sec: None,
+            range_end_sec: None,
+            tracks: vec![
+                ExportTrack { id: "v1".into(), kind: "video".into(), order: 0, muted: false, solo: false, hidden: false, volume: 1.0, pan: 0.0, auto_silence_drop: false },
+                ExportTrack { id: "v2".into(), kind: "video".into(), order: 1, muted: false, solo: false, hidden: false, volume: 1.0, pan: 0.0, auto_silence_drop: false },
+            ],
+            clips: vec![
+                ExportClip {
+                    id: "c_still".into(),
+                    track_id: "v2".into(),
+                    media_id: Some("p1".into()),
+                    kind: "image".into(),
+                    start_sec: 0.0,
+                    duration_sec: 12.0,
+                    source_in_sec: 0.0,
+                    speed: 1.0,
+                    volume: 1.0,
+                    muted: true,
+                    fade_in_sec: 0.0,
+                    fade_out_sec: 0.0,
+                    transform: Default::default(),
+                    color: Default::default(),
+                    keyframes: Default::default(),
+                    ken_burns: None,
+                    chroma_key: Default::default(),
+                    mask: Default::default(),
+                    audio_fx: Default::default(),
+                    transition_in: None,
+                    transition_out: None,
+                    text: None,
+                    graphic: None,
+                    effect: None,
+                    effects: vec![],
+                },
+            ],
+            captions: vec![],
+            background_fill: "black".into(),
+            caption_style: Default::default(),
+            draw_safe_zones: true,
+            audio_mode: "passthrough".into(),
+            loop_safe_fade_ms: 0,
+        };
+        let (in_s, map_s) = prepare_clip_inputs_ext(&req_still, &reg, true, InputMode::VideoOnly, &HashMap::new());
+        assert_eq!(in_s[0].image_fps.as_deref(), Some("60"));
+        let (g_still, _) = compile_filter_complex(&req_still, &in_s, &map_s, &reg, false, None);
+        assert!(g_still.contains("tpad=stop_mode=clone:stop=-1,trim=start_frame=0:end_frame=720"), "12s still must use infinite tpad clone for 720 frames");
+        assert!(!g_still.contains("loop=loop=-1"), "Old loop=loop=-1 must be replaced");
+        assert!(!g_still.contains("scale="), "Identity 1920x1080 V2 plate must skip CPU scale completely");
+        assert!(g_still.contains("overlay=x='0':y='0':format=yuv420:eval=init"), "Identity fast-path must use constant 0,0 overlay");
+        assert!(g_still.contains("drawbox=x=0:y=990:w=1920:h=90:color=0xEF4444@0.26:t=fill"), "16:9 YouTube 90px bottom scrubber safe-zone missing");
+
+        // 2. Same-track V2 cross-dissolve compiles via pure-YUV xfade BEFORE compositing over V1 (zero V1 bleed-through!)
+        let req_xf = ExportRequest {
+            output_path: "C:/out_xf.mp4".into(),
+            mode: "full".into(),
+            width: 1920,
+            height: 1080,
+            fps: 60.0,
+            codec: "h264_amf".into(),
+            quality_qp: 20,
+            audio_bitrate_kbps: 256,
+            total_duration_sec: 8.0,
+            range_start_sec: None,
+            range_end_sec: None,
+            tracks: vec![
+                ExportTrack { id: "v1".into(), kind: "video".into(), order: 0, muted: false, solo: false, hidden: false, volume: 1.0, pan: 0.0, auto_silence_drop: false },
+                ExportTrack { id: "v2".into(), kind: "video".into(), order: 1, muted: false, solo: false, hidden: false, volume: 1.0, pan: 0.0, auto_silence_drop: false },
+            ],
+            clips: vec![
+                ExportClip {
+                    id: "c_v1".into(),
+                    track_id: "v1".into(),
+                    media_id: Some("bg".into()),
+                    kind: "image".into(),
+                    start_sec: 0.0,
+                    duration_sec: 8.0,
+                    source_in_sec: 0.0,
+                    speed: 1.0,
+                    volume: 1.0,
+                    muted: true,
+                    fade_in_sec: 0.0,
+                    fade_out_sec: 0.0,
+                    transform: Default::default(),
+                    color: Default::default(),
+                    keyframes: Default::default(),
+                    ken_burns: None,
+                    chroma_key: Default::default(),
+                    mask: Default::default(),
+                    audio_fx: Default::default(),
+                    transition_in: None,
+                    transition_out: None,
+                    text: None,
+                    graphic: None,
+                    effect: None,
+                    effects: vec![],
+                },
+                ExportClip {
+                    id: "c_p1".into(),
+                    track_id: "v2".into(),
+                    media_id: Some("p1".into()),
+                    kind: "image".into(),
+                    start_sec: 0.0,
+                    duration_sec: 4.0,
+                    source_in_sec: 0.0,
+                    speed: 1.0,
+                    volume: 1.0,
+                    muted: true,
+                    fade_in_sec: 0.0,
+                    fade_out_sec: 0.0,
+                    transform: Default::default(),
+                    color: Default::default(),
+                    keyframes: Default::default(),
+                    ken_burns: None,
+                    chroma_key: Default::default(),
+                    mask: Default::default(),
+                    audio_fx: Default::default(),
+                    transition_in: None,
+                    transition_out: Some(ExportTransition { kind: "cross-dissolve".into(), duration_sec: 0.5 }),
+                    text: None,
+                    graphic: None,
+                    effect: None,
+                    effects: vec![],
+                },
+                ExportClip {
+                    id: "c_p2".into(),
+                    track_id: "v2".into(),
+                    media_id: Some("p2".into()),
+                    kind: "image".into(),
+                    start_sec: 4.0,
+                    duration_sec: 4.0,
+                    source_in_sec: 0.0,
+                    speed: 1.0,
+                    volume: 1.0,
+                    muted: true,
+                    fade_in_sec: 0.0,
+                    fade_out_sec: 0.0,
+                    transform: Default::default(),
+                    color: Default::default(),
+                    keyframes: Default::default(),
+                    ken_burns: None,
+                    chroma_key: Default::default(),
+                    mask: Default::default(),
+                    audio_fx: Default::default(),
+                    transition_in: Some(ExportTransition { kind: "cross-dissolve".into(), duration_sec: 0.5 }),
+                    transition_out: None,
+                    text: None,
+                    graphic: None,
+                    effect: None,
+                    effects: vec![],
+                },
+            ],
+            captions: vec![],
+            background_fill: "black".into(),
+            caption_style: Default::default(),
+            draw_safe_zones: false,
+            audio_mode: "passthrough".into(),
+            loop_safe_fade_ms: 0,
+        };
+        let (in_x, map_x) = prepare_clip_inputs_ext(&req_xf, &reg, true, InputMode::VideoOnly, &HashMap::new());
+        let (g_xf, _) = compile_filter_complex(&req_xf, &in_x, &map_x, &reg, false, None);
+        assert!(g_xf.contains("xfade=transition=fade:duration=0.500000:offset=3.750000"), "V2 adjacent cross-dissolve must compile via FFmpeg xfade (got:\n{g_xf})");
+        assert!(!g_xf.contains("fade=t=out"), "Interior V2 seam must not alpha-fade out against V1");
+        assert!(!g_xf.contains("fade=t=in"), "Interior V2 seam must not alpha-fade in against V1");
+        assert!(g_xf.contains("[vc_xf1]overlay=x=0:y=0:format=yuv420:eval=init"), "Opaque V2 xfade chain must stay pure YUV420p for 0% V1 bleed-through");
     }
 }

@@ -73,6 +73,7 @@ pub fn is_clip_untouched(clip: &ExportClip) -> bool {
     is_default_transform(&clip.transform)
         && is_default_color(&clip.color)
         && !clip.keyframes.has_any_animation()
+        && !clip.ken_burns.as_ref().map(|kb| kb.is_active()).unwrap_or(false)
         && !clip.chroma_key.enabled
         && (clip.mask.shape.is_empty() || clip.mask.shape == "none")
         && !clip.audio_fx.is_active()
@@ -91,6 +92,7 @@ fn is_clip_base_untouched(clip: &ExportClip) -> bool {
     is_default_transform(&clip.transform)
         && is_default_color(&clip.color)
         && !clip.keyframes.has_any_animation()
+        && !clip.ken_burns.as_ref().map(|kb| kb.is_active()).unwrap_or(false)
         && !clip.chroma_key.enabled
         && (clip.mask.shape.is_empty() || clip.mask.shape == "none")
         && !clip.audio_fx.is_active()
@@ -347,8 +349,10 @@ pub fn analyze_lossless_eligibility(
             reasons.push("Color grading or LUT applied".into());
             break;
         }
-        if clip.keyframes.has_any_animation() {
-            reasons.push("Keyframe animation requires rendering".into());
+        if clip.keyframes.has_any_animation()
+            || clip.ken_burns.as_ref().map(|kb| kb.is_active()).unwrap_or(false)
+        {
+            reasons.push("Keyframe or Ken Burns animation requires rendering".into());
             break;
         }
         if clip.chroma_key.enabled || (clip.mask.shape != "none" && !clip.mask.shape.is_empty()) {
@@ -482,6 +486,7 @@ mod tests {
             transform: ExportTransform::default(),
             color: ExportColorGrade::default(),
             keyframes: Default::default(),
+            ken_burns: None,
             chroma_key: Default::default(),
             mask: Default::default(),
             audio_fx: Default::default(),
@@ -590,6 +595,7 @@ mod tests {
             transform: ExportTransform::default(),
             color: ExportColorGrade::default(),
             keyframes: Default::default(),
+            ken_burns: None,
             chroma_key: Default::default(),
             mask: Default::default(),
             audio_fx: Default::default(),
